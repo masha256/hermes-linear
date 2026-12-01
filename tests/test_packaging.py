@@ -7,8 +7,10 @@ manager treats as "installs nothing", truthful versions, and README disclosures 
 
 from __future__ import annotations
 
+import ast
 import importlib
 import re
+import sys
 import tomllib
 
 import pytest
@@ -41,12 +43,40 @@ def test_manifest_v2_metadata():
     assert {"gateway", "linear"} <= set(MANIFEST["tags"])
 
 
-def test_pyproject_is_not_an_install_declaration():
+AIOHTTP_REQUIREMENT = "aiohttp>=3.14.5,<4"
+
+# Top-level modules Hermes itself provides; every other non-stdlib import is third-party.
+HERMES_CORE_MODULES = {
+    "agent", "gateway", "hermes_cli", "hermes_constants", "hermes_yaml", "model_tools",
+    "plugins", "pm", "tools",
+}
+
+
+def test_pyproject_does_not_build_the_plugin_as_a_package():
     """A pyproject with [build-system] makes Hermes's PM build the plugin as an editable
     package into every environment generation, even with no dependencies."""
     assert "build-system" not in PYPROJECT
     assert "entry-points" not in PYPROJECT["project"]
-    assert PYPROJECT["project"]["dependencies"] == []
+
+
+def test_pyproject_declares_aiohttp():
+    """Hermes ships aiohttp in its base install only on Python 3.14+; on 3.11-3.13 it comes
+    with the messaging extras alone, so the plugin must declare it (catalog review of
+    NousResearch/hermes-agent#160596, RET-256). The floor matches Hermes's own pin
+    (3.14.5: patched CVE family)."""
+    assert PYPROJECT["project"]["dependencies"] == [AIOHTTP_REQUIREMENT]
+
+
+def test_plugin_yaml_has_no_python_dependencies():
+    """With a [project] table, pyproject.toml owns the declaration and Hermes ignores
+    plugin.yaml python_dependencies (pm.plugin_declarations.read_python_declaration).
+    A copy there would drift silently."""
+    assert "python_dependencies" not in MANIFEST
+    assert "pip_dependencies" not in MANIFEST
+
+
+def test_hermes_reads_aiohttp_and_no_package_build():
+    """What Hermes's package manager itself reads from this checkout."""
     try:
         decl = importlib.import_module("pm.plugin_declarations")
     except ImportError:
@@ -58,7 +88,33 @@ def test_pyproject_is_not_an_install_declaration():
     if not hasattr(result, "pyproject_installs"):
         pytest.skip("PythonDeclaration has no pyproject_installs in this Hermes")
     assert result.pyproject_installs is False
-    assert tuple(result.install_requirements) == ()
+    assert tuple(result.install_requirements) == (AIOHTTP_REQUIREMENT,)
+
+
+def _third_party_imports() -> dict[str, list[str]]:
+    found: dict[str, list[str]] = {}
+    for path in sorted((REPO_ROOT / "hermes_linear").rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(), str(path))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            else:
+                continue
+            for name in names:
+                top = name.split(".")[0]
+                if top not in sys.stdlib_module_names and top not in HERMES_CORE_MODULES:
+                    found.setdefault(top, []).append(f"{path.name}:{node.lineno}")
+    return found
+
+
+def test_every_third_party_import_is_declared():
+    declared = {re.split(r"[\s<>=!~;\[]", req, maxsplit=1)[0].lower()
+                for req in PYPROJECT["project"]["dependencies"]}
+    imported = _third_party_imports()
+    assert "aiohttp" in imported  # the scan itself works
+    undeclared = {mod: where for mod, where in imported.items() if mod.lower() not in declared}
+    assert not undeclared, f"declare in pyproject.toml [project].dependencies: {undeclared}"
 
 
 def test_readme_not_affiliated_with_linear():
