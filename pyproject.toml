@@ -1,18 +1,20 @@
-# Metadata and test config only. There is deliberately no [build-system] and no
-# entry point: Hermes installs this plugin as a directory (plugin.yaml + the
-# repo-root __init__.py shim). A [build-system] table makes Hermes's package
-# manager treat the file as an install declaration and build the plugin into
-# every environment it prepares, even with no dependencies.
+# Metadata, the runtime dependency declaration and test config. There is deliberately
+# no [build-system] and no entry point: Hermes installs this plugin as a directory
+# (plugin.yaml + the repo-root __init__.py shim) and installs only [project].dependencies.
+# A [build-system] table would also make Hermes's package manager build the plugin
+# itself as a package into every environment it prepares.
 
 [project]
 name = "hermes-linear"
-version = "0.2.1"
+version = "0.2.2"
 description = "Linear channel (platform) plugin for Hermes Agent"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
-# Runtime deps (aiohttp) are supplied by Hermes itself; nothing to install.
-dependencies = []
+# Hermes's package manager installs these (this [project] table owns the declaration, so
+# plugin.yaml carries no python_dependencies). Hermes's base install has aiohttp only on
+# Python 3.14+; the floor matches Hermes's own pin (patched CVE family).
+dependencies = ["aiohttp>=3.14.5,<4"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
