@@ -202,7 +202,7 @@ The plugin requests the scopes `read, write, app:mentionable, app:assignable`.
 
 The plugin runs one local listener (default `127.0.0.1:8650`) shared by every profile in the gateway, with a single route: `POST /linear/<profile>/webhook`. A profile that sets its own `listener_host`/`listener_port` gets a separate listener there. Linear must reach it over public HTTPS. Any tunnel or proxy works as long as it forwards to the listener **with the path unchanged**. Forwarding only `/linear/` is enough; nothing else is served.
 
-Your webhook URL is always `https://<public_host>/linear/<profile>/webhook`. `hermes linear setup` asks for `public_host` (it suggests your Tailscale name when Tailscale is installed; overwrite it for any other option) and prints the exact URL.
+Your webhook URL is always `https://<public_host>/linear/<profile>/webhook`. `hermes linear setup` asks how you expose the listener (Tailscale Funnel, Cloudflare Tunnel, or an HTTPS host/proxy you already run), then for `public_host` (with Tailscale it suggests your Tailscale name), and prints the exact URL plus the matching commands or config. It only prints: it never runs `tailscale` or `cloudflared`, creates DNS records, or starts a service.
 
 No extra auth is needed at the tunnel: every webhook is HMAC-signed and rejected if older than 60 s.
 
@@ -229,7 +229,7 @@ tailscale funnel status
 
 ### Cloudflare Tunnel
 
-Use a **named tunnel** on a domain whose DNS is on Cloudflare. `cloudflared` connects outbound, so no inbound ports are opened. See Cloudflare's [locally-managed tunnel guide](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/local-management/create-local-tunnel/) for installing `cloudflared`.
+Use a **named tunnel** on a domain whose DNS is on Cloudflare. Pick *Cloudflare Tunnel* in `hermes linear setup` and it prints these commands and this `config.yml` for your hostname and `listener_port`. `cloudflared` connects outbound, so no inbound ports are opened. See Cloudflare's [locally-managed tunnel guide](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/local-management/create-local-tunnel/) for installing `cloudflared`.
 
 ```bash
 cloudflared tunnel login                       # once; opens a browser to pick the zone
@@ -249,6 +249,8 @@ ingress:
   - service: http_status:404
 ```
 
+Only `/linear/*` on that hostname reaches the listener, with the path unchanged; every other path (and hostname) gets a 404 from the catch-all, so nothing else on the machine, such as the Hermes dashboard, is exposed. Use your profile's `listener_port` if it isn't 8650.
+
 ```bash
 cloudflared tunnel run hermes                  # foreground, to test
 sudo cloudflared service install               # then run it as a service
@@ -256,7 +258,7 @@ sudo cloudflared service install               # then run it as a service
 
 - `public_host` is `hermes.example.com` (no port); the webhook URL is `https://hermes.example.com/linear/<profile>/webhook`.
 - The service reads its config from `/etc/cloudflared/` when installed as root; copy `config.yml` and the credentials file there if it can't find them. See [run as a service](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/local-management/as-a-service/).
-- **Quick tunnels** (`cloudflared tunnel --url http://127.0.0.1:8650`) give a random `*.trycloudflare.com` URL that changes on every restart, so you'd re-edit the Linear app each time. Testing only.
+- **Quick tunnels** (`cloudflared tunnel --url http://127.0.0.1:8650`) give a random `*.trycloudflare.com` URL that changes on every restart, so you'd re-edit the Linear app each time, and they forward every path on the port. Testing only; setup warns if `public_host` is a `trycloudflare.com` name.
 
 ### ngrok
 
@@ -326,7 +328,7 @@ hermes linear setup            # or: hermes gateway setup → Linear
 hermes -p <profile> linear setup
 ```
 
-The wizard stores secrets in the profile's `.env`, other settings in the profile's `config.yaml`, prints the webhook URL, and runs a live check. Restart the gateway afterwards. Its step 3 prints a Tailscale Funnel command; skip it if you expose the webhook another way.
+The wizard stores secrets in the profile's `.env`, other settings in the profile's `config.yaml`, prints the webhook URL, and runs a live check. Restart the gateway afterwards. Its step 3 prints how to expose the listener for the option you picked: a Tailscale Funnel command (the default), Cloudflare named-tunnel commands and `config.yml`, or the route to add to your existing HTTPS host/proxy (ngrok and other options: pick the last and see [Expose the webhook](#expose-the-webhook)). You run those yourself.
 
 Manual setup is equivalent:
 
@@ -457,7 +459,7 @@ Everything the plugin does outside Hermes itself, for a quick review before you 
 - **Listener.** One long-running HTTP listener per gateway, on `127.0.0.1:8650` by default. You expose it yourself with a tunnel or proxy.
 - **Secrets.** `LINEAR_CLIENT_SECRET` and `LINEAR_WEBHOOK_SECRET` live in the profile's `.env` and are read through Hermes. Access tokens stay in memory.
 - **Local files.** State is a SQLite database at `<HERMES_HOME>/plugin-data/linear/data.db`. `linear_attach` reads a file you name, if Hermes's media policy allows it. `linear_sync_spec` and `linear_sync_plan` read the file you name and write ticket IDs back into the plan file.
-- **Commands.** The sync tools run `git` (`log`, `status`, `rev-parse`, `remote get-url`) in the file's repo to build commit links. `hermes linear status` runs `git log` on the plugin's own checkout. `hermes linear setup` runs `tailscale status --json` (read-only) and prints, never runs, a Funnel command.
+- **Commands.** The sync tools run `git` (`log`, `status`, `rev-parse`, `remote get-url`) in the file's repo to build commit links. `hermes linear status` runs `git log` on the plugin's own checkout. `hermes linear setup` runs `tailscale status --json` (read-only, Tailscale option only) and prints, never runs, the Funnel or `cloudflared` commands.
 - **Test webhook.** `hermes linear test` sends one signed test webhook to your public webhook URL.
 
 ## Limitations

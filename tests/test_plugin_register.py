@@ -525,7 +525,8 @@ class FakeClient:
 
 class Harness:
     def __init__(self, *, config=None, secrets=None, answers=None, hidden=None, client=None,
-                 host="box.tail1234.ts.net:8443", store=None, adapters=None, post=None):
+                 host="box.tail1234.ts.net:8443", store=None, adapters=None, post=None,
+                 exposure=None):
         self.config = dict(config or {})
         self.secrets = dict(secrets or {})
         self.answers = list(answers or [])
@@ -536,6 +537,17 @@ class Harness:
         self.prompts: list[str] = []
         self.client = client or FakeClient()
         self.clients_made: list[tuple] = []
+        self.detect_calls = 0
+        self.choices: list[tuple] = []
+
+        def detect():
+            self.detect_calls += 1
+            return host
+
+        def choose(question, labels, default=0):
+            self.choices.append((question, list(labels), default))
+            return [k for k, _ in setup_cli.EXPOSURE_CHOICES].index(exposure)
+
         self.env = setup_cli.CliEnv(
             profile="neo",
             get_config=lambda k, d=None: self.config.get(k, d),
@@ -546,10 +558,11 @@ class Harness:
             ask_secret=self._ask_secret,
             out=self.lines.append,
             make_client=self._make_client,
-            detect_host=lambda: host,
+            detect_host=detect,
             post=post or self._no_post,
             open_store=lambda: store,
             adapters=adapters if adapters is not None else {},
+            choose=choose if exposure is not None else None,
         )
 
     def _set(self, k, v):
@@ -637,6 +650,83 @@ def test_setup_host_prompt_when_tailscale_unavailable():
                 hidden=[CLIENT_SECRET, WEBHOOK_SECRET])
     assert run_setup(h) == 0
     assert "https://hooks.example.com/linear/neo/webhook" in h.text
+
+
+def test_setup_without_choose_hook_defaults_to_tailscale_without_prompting():
+    h = Harness(answers=["", CLIENT_ID, UUID_A], hidden=[CLIENT_SECRET, WEBHOOK_SECRET])
+    assert h.env.choose is None
+    assert run_setup(h) == 0
+    assert "tailscale funnel --bg" in h.text and "cloudflared" not in h.text
+
+
+def test_setup_choice_tailscale_keeps_funnel_output():
+    h = Harness(exposure="tailscale", config={"listener_port": 8650},
+                answers=["", CLIENT_ID, UUID_A], hidden=[CLIENT_SECRET, WEBHOOK_SECRET])
+    assert run_setup(h) == 0
+    assert h.choices and h.choices[0][2] == 0  # Tailscale is the menu default
+    assert len(h.choices[0][1]) == 3
+    assert ("tailscale funnel --bg --https=8443 --set-path /linear "
+            "http://127.0.0.1:8650/linear") in h.text
+    assert "https://box.tail1234.ts.net:8443/linear/neo/webhook" in h.text
+    assert "cloudflared" not in h.text
+
+
+def test_setup_cloudflare_prints_named_tunnel_config_for_listener_port():
+    h = Harness(exposure="cloudflare", config={"listener_port": 8765},
+                answers=["https://hermes.example.com/", CLIENT_ID, UUID_A],
+                hidden=[CLIENT_SECRET, WEBHOOK_SECRET])
+    assert run_setup(h) == 0
+    assert h.detect_calls == 0  # no `tailscale status` for a Cloudflare setup
+    assert "https://hermes.example.com/linear/neo/webhook" in h.text
+    assert ("public_host", "hermes.example.com") in h.set_calls
+    for cmd in ("cloudflared tunnel create hermes",
+                "cloudflared tunnel route dns hermes hermes.example.com"):
+        assert f"   {cmd}" in h.lines
+    # /linear/* goes to the loopback listener on its configured port, then a 404 catch-all
+    rules = [ln.strip() for ln in h.lines if ln.startswith("     ")]
+    i = rules.index("- hostname: hermes.example.com")
+    assert rules[i:i + 4] == ["- hostname: hermes.example.com", "path: ^/linear/",
+                              "service: http://127.0.0.1:8765", "- service: http_status:404"]
+    assert rules[-1] == "- service: http_status:404"
+    assert sum("service:" in r for r in rules) == 2  # nothing else (no dashboard) is routed
+    assert "tailscale funnel" not in h.text
+    assert "trycloudflare" not in h.text
+
+
+def test_cloudflare_config_routes_only_linear_path():
+    cfg = setup_cli.cloudflare_config("hooks.example.org", 8650)
+    assert cfg.splitlines()[-4:] == [
+        "  - hostname: hooks.example.org", "    path: ^/linear/",
+        "    service: http://127.0.0.1:8650", "  - service: http_status:404"]
+    assert "rewrite" not in cfg and "originRequest" not in cfg
+
+
+def test_setup_cloudflare_does_not_suggest_tailscale_host():
+    h = Harness(exposure="cloudflare", config={"public_host": "box.tail1234.ts.net:8443"},
+                answers=["", CLIENT_ID, UUID_A], hidden=[CLIENT_SECRET, WEBHOOK_SECRET])
+    assert run_setup(h) == 1  # blank answer, no stale Tailscale default
+    assert "A public host is required" in h.text and h.saved == []
+
+
+def test_setup_cloudflare_quick_tunnel_warned_as_unstable():
+    h = Harness(exposure="cloudflare", answers=["calm-fox-1234.trycloudflare.com", CLIENT_ID,
+                                                UUID_A],
+                hidden=[CLIENT_SECRET, WEBHOOK_SECRET])
+    assert run_setup(h) == 0
+    warn = [ln for ln in h.lines if "trycloudflare" in ln and ln.startswith("⚠")]
+    assert len(warn) == 1 and "changes on every restart" in warn[0]
+    assert "testing only" in h.text
+
+
+def test_setup_existing_https_prints_routing_only():
+    h = Harness(exposure="existing", config={"listener_port": 8650},
+                answers=["proxy.example.net", CLIENT_ID, UUID_A],
+                hidden=[CLIENT_SECRET, WEBHOOK_SECRET])
+    assert run_setup(h) == 0
+    assert h.detect_calls == 0
+    assert "https://proxy.example.net/linear/neo/webhook" in h.text
+    assert "http://127.0.0.1:8650" in h.text
+    assert "tailscale funnel" not in h.text and "cloudflared" not in h.text
 
 
 def test_setup_keeps_existing_secrets_on_blank_input():
