@@ -3,7 +3,8 @@
 All I/O goes through ``CliEnv`` so tests inject prompts, output, HTTP, Linear and the store;
 ``default_env(ctx)`` wires the real ones. Secrets are read with a hidden prompt, stored with
 ``save_env_values`` (profile ``.env``), never passed to ``set_config`` and never printed.
-Nothing here runs ``tailscale funnel``; the command is printed for the operator.
+Nothing here runs ``tailscale funnel`` or ``cloudflared``, creates DNS records or starts a
+service; the commands and config are printed for the operator.
 """
 
 from __future__ import annotations
@@ -40,6 +41,14 @@ WEBHOOK_CATEGORIES = (
     "OAuth app",
 )
 FUNNEL_HTTPS_PORT = 8443
+#: How the listener is exposed; setup only changes which instructions it prints.
+EXPOSURE_TAILSCALE, EXPOSURE_CLOUDFLARE, EXPOSURE_EXISTING = "tailscale", "cloudflare", "existing"
+EXPOSURE_CHOICES = (
+    (EXPOSURE_TAILSCALE, "Tailscale Funnel"),
+    (EXPOSURE_CLOUDFLARE, "Cloudflare Tunnel (named tunnel on your own domain)"),
+    (EXPOSURE_EXISTING, "An HTTPS host/proxy I already run"),
+)
+CLOUDFLARE_TUNNEL_NAME = "hermes"
 SCOPES = "read, write, app:mentionable, app:assignable"
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
@@ -61,6 +70,8 @@ class CliEnv:
     adapters: dict = field(default_factory=dict)
     now: Callable[[], float] = time.time
     revision: Callable[[], "str | None"] = lambda: None  # plugin checkout on disk
+    # (question, labels, default_index) -> index; None = Tailscale Funnel, no prompt
+    choose: "Callable[[str, list, int], int] | None" = None
 
 
 # ------------------------------------------------------------------ helpers
@@ -93,6 +104,44 @@ def webhook_url(host: str, profile: str) -> str:
 def funnel_command(port: int) -> str:
     return (f"tailscale funnel --bg --https={FUNNEL_HTTPS_PORT} --set-path /linear "
             f"http://127.0.0.1:{port}/linear")
+
+
+def cloudflare_commands(hostname: str, tunnel: str = CLOUDFLARE_TUNNEL_NAME) -> list[str]:
+    """One-time named-tunnel commands for the operator (printed, never run)."""
+    return [
+        "cloudflared tunnel login",
+        f"cloudflared tunnel create {tunnel}",
+        f"cloudflared tunnel route dns {tunnel} {hostname}",
+    ]
+
+
+def cloudflare_config(hostname: str, port: int) -> str:
+    """``config.yml`` for a named tunnel: ``/linear/*`` goes to the loopback listener with the
+    path unchanged; every other path and hostname gets a 404 from the edge."""
+    return "\n".join([
+        "tunnel: <tunnel-uuid>",
+        "credentials-file: <home>/.cloudflared/<tunnel-uuid>.json",
+        "ingress:",
+        f"  - hostname: {hostname}",
+        "    path: ^/linear/",
+        f"    service: http://127.0.0.1:{port}",
+        "  - service: http_status:404",
+    ])
+
+
+def _is_quick_tunnel(host: str) -> bool:
+    return host.split(":", 1)[0].lower().endswith(".trycloudflare.com")
+
+
+def _choose_exposure(env: CliEnv) -> str:
+    if env.choose is None:
+        return EXPOSURE_TAILSCALE
+    labels = [label for _, label in EXPOSURE_CHOICES]
+    try:
+        idx = int(env.choose("How will Linear reach the webhook listener?", labels, 0))
+    except (TypeError, ValueError):
+        idx = 0
+    return EXPOSURE_CHOICES[idx][0] if 0 <= idx < len(EXPOSURE_CHOICES) else EXPOSURE_TAILSCALE
 
 
 def tailscale_dns_name(timeout_s: float = 3.0) -> str | None:
@@ -222,10 +271,18 @@ def interactive_setup(ctx: Any = None, *, env: CliEnv | None = None) -> int:
     out("   (any HTTPS callback URL works if one is asked for). Enable client credentials;")
     out(f"   the plugin requests scopes: {SCOPES}.")
 
-    detected = env.detect_host()
+    exposure = _choose_exposure(env)
     current_host = str(env.get_config("public_host", "") or "").strip()
-    host = env.ask("Public HTTPS host[:port] for the webhook (Tailscale Funnel name)",
-                   current_host or detected or "").strip()
+    if exposure == EXPOSURE_TAILSCALE:
+        question = "Public HTTPS host[:port] for the webhook (Tailscale Funnel name)"
+        suggested = current_host or env.detect_host() or ""
+    elif exposure == EXPOSURE_CLOUDFLARE:
+        question = "Public hostname routed to your Cloudflare named tunnel (e.g. hermes.example.com)"
+        suggested = "" if ".ts.net" in current_host else current_host
+    else:
+        question = "Public HTTPS host[:port] that forwards /linear/ to this machine"
+        suggested = current_host
+    host = env.ask(question, suggested).strip()
     host = host.removeprefix("https://").rstrip("/")
     if not host:
         out("✗ A public host is required for the webhook URL.")
@@ -238,8 +295,30 @@ def interactive_setup(ctx: Any = None, *, env: CliEnv | None = None) -> int:
     for cat in WEBHOOK_CATEGORIES:
         out(f"     • {cat}")
     out("")
-    out("3. Expose the listener through Tailscale Funnel (run this yourself; setup never does):")
-    out(f"   {funnel_command(port)}")
+    if exposure == EXPOSURE_TAILSCALE:
+        out("3. Expose the listener through Tailscale Funnel (run this yourself; setup never does):")
+        out(f"   {funnel_command(port)}")
+    elif exposure == EXPOSURE_CLOUDFLARE:
+        hostname = host.split(":", 1)[0]
+        out("3. Expose the listener through a Cloudflare named tunnel (run these yourself; setup")
+        out("   never runs cloudflared, creates DNS records or installs a service):")
+        for cmd in cloudflare_commands(hostname):
+            out(f"   {cmd}")
+        out("   then write ~/.cloudflared/config.yml (fill in the UUID and credentials path that")
+        out("   `tunnel create` printed):")
+        for line in cloudflare_config(hostname, port).splitlines():
+            out(f"     {line}")
+        out(f"   and run it: cloudflared tunnel run {CLOUDFLARE_TUNNEL_NAME} (or install it as a "
+            "service).")
+        out(f"   Only /linear/* reaches 127.0.0.1:{port}, path unchanged; everything else is a 404.")
+        if ":" in host:
+            out("⚠ Cloudflare serves the tunnel on port 443; drop the port from the host.")
+        if _is_quick_tunnel(host):
+            out("⚠ *.trycloudflare.com is a quick-tunnel URL: it changes on every restart, so the")
+            out("  Linear webhook URL breaks each time. Use it for testing only.")
+    else:
+        out("3. Route https://<host>/linear/* on your proxy to the listener, path unchanged:")
+        out(f"   http://127.0.0.1:{port}  (serve nothing else; setup does not configure the proxy)")
     out("")
 
     current_cid = str(env.get_config("client_id", "") or "").strip()
@@ -507,6 +586,10 @@ def make_handler(ctx: Any) -> Callable[[Any], int]:
 def default_env(ctx: Any) -> CliEnv:
     from hermes_cli.gateway_setup_wizard import save_env_values
     from hermes_cli.setup import prompt
+    try:
+        from hermes_cli.setup import prompt_choice
+    except ImportError:  # older Hermes: no menu, Tailscale Funnel as before
+        prompt_choice = None
 
     from . import plugin
     from .adapter import ADAPTERS
@@ -535,11 +618,13 @@ def default_env(ctx: Any) -> CliEnv:
         post=aiohttp_post,
         open_store=open_store,
         adapters=ADAPTERS,
+        choose=prompt_choice,
     )
 
 
 __all__ = [
-    "BLOCKED_LABEL", "CliEnv", "FUNNEL_HTTPS_PORT", "TEST_WEBHOOK_PREFIX", "WEBHOOK_CATEGORIES", "aiohttp_post", "default_env",
+    "BLOCKED_LABEL", "CliEnv", "EXPOSURE_CHOICES", "FUNNEL_HTTPS_PORT", "TEST_WEBHOOK_PREFIX",
+    "WEBHOOK_CATEGORIES", "aiohttp_post", "cloudflare_commands", "cloudflare_config", "default_env",
     "funnel_command", "interactive_setup", "make_handler", "run_status", "run_test",
     "setup_parser", "signed_test_event", "tailscale_dns_name", "webhook_url",
 ]
