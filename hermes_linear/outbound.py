@@ -37,7 +37,8 @@ Q8, Q10).
   original elicitation stays in the thread, so re-sending its text would duplicate it.
 * Tool events from ``hooks.py`` (already on the loop): start/finish actions with the fast-tool
   skip, todo -> plan, and the session link. RET-308: a finished ``skill_view`` of
-  manage-superpowers marks the session; it and an ``ok`` sync/task-state result queue a
+  manage-superpowers (``success: true``) or an ``ok`` sync/task-state result marks the
+  session and queues a
   ticket-derived plan rebuild (``presentation.PlanRebuilder``), and a marked session's todo
   writes no plan.
 
@@ -797,24 +798,26 @@ class Outbound:
             return False
 
     def _superpowers_triggers(self, name: str, t: Target, ev: dict) -> None:
-        """Spec §1.1/§1.2: a successful ``skill_view`` of manage-superpowers marks the
-        session and rebuilds; an ``ok`` sync/task-state result rebuilds. Never raises: a
-        presentation write must not break the tool event."""
+        """Spec §1.1/§1.2: a successful ``skill_view`` of manage-superpowers (not an error
+        status, and a JSON result with ``success: true``) or an ``ok`` sync/task-state result
+        marks the session and rebuilds its plan. Never raises: a presentation write must not
+        break the tool event."""
         try:
             if name == "skill_view":
                 args = ev.get("args")
                 skill = args.get("name") if isinstance(args, dict) else None
                 if (skill is None or not str(skill).endswith(SKILL_NAME_SUFFIX)
-                        or ev.get("status") == "error"):
+                        or ev.get("status") == "error"
+                        or not _result_true(ev.get("result"), "success")):
                     return
-                store = self.a._store
-                session = store.session(t.sid) if store is not None else None
-                if store is None or session is None:
-                    return
-                store.mark_superpowers(t.sid, session.issue_id)
-                self.rebuild_plan(t)
-            elif name in REBUILD_TOOLS and _result_ok(ev.get("result")):
-                self.rebuild_plan(t)
+            elif not (name in REBUILD_TOOLS and _result_true(ev.get("result"), "ok")):
+                return
+            store = self.a._store
+            session = store.session(t.sid) if store is not None else None
+            if store is None or session is None:
+                return
+            store.mark_superpowers(t.sid, session.issue_id)
+            self.rebuild_plan(t)
         except Exception as exc:  # noqa: BLE001
             log.warning("linear: superpowers plan trigger for session %s failed: %s", t.sid,
                         type(exc).__name__)
@@ -822,17 +825,22 @@ class Outbound:
     def rebuild_plan(self, t: Target) -> None:
         """Queue a plan rebuild for ``t.sid``, and for the ticket's newest delegation session
         when that is another superpowers session (a sync from an @mention thread also
-        updates the build's own checklist). Synchronous, on the loop."""
-        store = self.a._store
-        session = store.session(t.sid) if store is not None else None
-        if store is None or session is None:
-            return
-        plans = self.a.plans
-        plans.request(t.sid, session.issue_id)
-        newest = store.newest_delegation_session(session.issue_id)
-        if (newest is not None and newest.agent_session_id != t.sid
-                and store.is_superpowers(newest.agent_session_id)):
-            plans.request(newest.agent_session_id, session.issue_id)
+        updates the build's own checklist). Synchronous, on the loop. Never raises: any
+        error is one WARNING with the sid and exception type."""
+        try:
+            store = self.a._store
+            session = store.session(t.sid) if store is not None else None
+            if store is None or session is None:
+                return
+            plans = self.a.plans
+            plans.request(t.sid, session.issue_id)
+            newest = store.newest_delegation_session(session.issue_id)
+            if (newest is not None and newest.agent_session_id != t.sid
+                    and store.is_superpowers(newest.agent_session_id)):
+                plans.request(newest.agent_session_id, session.issue_id)
+        except Exception as exc:  # noqa: BLE001 - a presentation write never fails a caller
+            log.warning("linear: plan rebuild request for session %s failed: %s", t.sid,
+                        type(exc).__name__)
 
     def _session_link(self, sid: str, hermes_session_id: str | None) -> None:
         settings = self.a._settings
@@ -845,15 +853,16 @@ class Outbound:
         self.writes.submit(sid, lambda: writer.set_external_url(sid, SESSION_LINK_LABEL, url))
 
 
-def _result_ok(result: Any) -> bool:
-    """True when a plugin tool's JSON result (plugin.tool_handler) has ``ok: true``."""
+def _result_true(result: Any, key: str) -> bool:
+    """True when a tool's JSON string result is a dict with ``key: true`` (``ok`` for the
+    plugin tools via plugin.tool_handler, ``success`` for Hermes's skill_view)."""
     if not isinstance(result, str):
         return False
     try:
         parsed = json.loads(result)
     except ValueError:
         return False
-    return isinstance(parsed, dict) and parsed.get("ok") is True
+    return isinstance(parsed, dict) and parsed.get(key) is True
 
 
 def _todos(args: Any, result: Any) -> list | None:

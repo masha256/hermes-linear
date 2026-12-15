@@ -762,9 +762,9 @@ def _plans(client, sid=None):
             if p is not None and (sid is None or s == sid)]
 
 
-def _skill_view(name="linear:manage-superpowers", status="ok", cid="sv1"):
+def _skill_view(name="linear:manage-superpowers", status="ok", cid="sv1", success=True):
     hooks.on_post_tool_call("skill_view", {"name": name},
-                            json.dumps({"success": True, "name": name}), "t",
+                            json.dumps({"success": success, "name": name}), "t",
                             tool_call_id=cid, status=status)
 
 
@@ -798,9 +798,31 @@ async def test_skill_view_other_skill_ignored(env, session_env):
     assert client.pres_reads == [] and _plans(client) == []
 
 
+async def test_skill_view_needs_success_true(env, session_env):
+    """R8: Hermes returns ``{"success": false}`` for a missing skill without an error
+    status; that load neither marks nor rebuilds. Non-JSON results don't count either."""
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    _skill_view(success=False, cid="sv1")
+    hooks.on_post_tool_call("skill_view", {"name": "linear:manage-superpowers"}, "loaded",
+                            "t", tool_call_id="sv2", status="ok")
+    await settle(a)
+    assert store.is_superpowers(D_SID) is False
+    assert client.pres_reads == [] and _plans(client) == []
+
+
 async def test_sync_tools_rebuild_only_on_ok(env, session_env):
     a, client, gw, store, order = env
     await _delegated(a, gw, session_env)
+    # R6: a failed (ok false) or non-JSON sync neither marks nor rebuilds.
+    _sync("linear_sync_spec", ok=False, cid="bad1")
+    hooks.on_post_tool_call("linear_task_state", {}, "not json", "t", tool_call_id="bad2",
+                            status="ok")
+    hooks.on_post_tool_call("linear_comment", {}, json.dumps({"ok": True}), "t",
+                            tool_call_id="bad3", status="ok")  # not a rebuild tool
+    await settle(a)
+    assert client.pres_reads == [] and _plans(client) == []
+    assert store.is_superpowers(D_SID) is False
     for i, tool in enumerate(sorted(outbound_mod.REBUILD_TOOLS)):
         _sync(tool, ok=True, cid=f"ok{i}")
         await settle(a)
@@ -808,13 +830,53 @@ async def test_sync_tools_rebuild_only_on_ok(env, session_env):
         "linear_sync_plan", "linear_sync_spec", "linear_task_state"]
     assert client.pres_reads == [D_ISSUE] * 3
     assert len(_plans(client, D_SID)) == 3
-    _sync("linear_sync_spec", ok=False, cid="bad1")
-    hooks.on_post_tool_call("linear_task_state", {}, "not json", "t", tool_call_id="bad2")
-    hooks.on_post_tool_call("linear_comment", {}, json.dumps({"ok": True}), "t",
-                            tool_call_id="bad3")  # not a rebuild tool
+    assert store.is_superpowers(D_SID) is True  # R6: a successful sync marks
+
+
+async def test_sync_marks_then_todo_writes_no_plan(env, session_env):
+    """R6: an unmarked session that runs a successful sync becomes a superpowers session,
+    so its later todo calls don't overwrite the ticket-derived plan."""
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    assert store.is_superpowers(D_SID) is False
+    _sync("linear_task_state", cid="s1")
     await settle(a)
-    assert client.pres_reads == [D_ISSUE] * 3
-    assert store.is_superpowers(D_SID) is False  # a sync never marks
+    assert store.is_superpowers(D_SID) is True
+    assert _plans(client) == [(D_SID, build_plan(SNAP, APP))]
+    n = len(client.updates)
+    todo = json.dumps({"todos": [{"id": "1", "content": "Write tests", "status": "pending"}]})
+    hooks.on_post_tool_call("todo", {}, todo, "t", tool_call_id="c1")
+    await settle(a)
+    assert client.updates[n:] == []
+
+
+async def test_rebuild_plan_never_raises(env, session_env, caplog):
+    """rebuild_plan is public (Task 5 calls it directly): any store/rebuilder error is one
+    WARNING with the sid and exception type, never raised to the caller."""
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    t = outbound_mod.Target(D_SID, "m1", (D_CHAT, None), "hook")
+
+    class Boom(Exception):
+        pass
+
+    def boom(*_a, **_k):
+        raise Boom("secret detail")
+
+    for attr, obj in [("session", store), ("request", a.plans)]:
+        caplog.clear()
+        orig = getattr(obj, attr)
+        setattr(obj, attr, boom)
+        try:
+            with caplog.at_level(logging.WARNING, logger="hermes_linear"):
+                a.outbound.rebuild_plan(t)
+        finally:
+            setattr(obj, attr, orig)
+        warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warns) == 1, warns
+        assert D_SID in warns[0] and "Boom" in warns[0] and "secret" not in warns[0]
+    await settle(a)
+    assert _plans(client) == []
 
 
 async def test_todo_suppressed_for_superpowers_session(env, session_env):
