@@ -36,7 +36,7 @@ Linear: RET-308
 
 ---
 
-### Task 1: Select options over 256 characters
+### Task 1: Select options over 256 characters — RET-312
 
 **Files:**
 - Modify: `hermes_linear/renderer.py` (two helpers)
@@ -72,7 +72,7 @@ In `test_adapter_outbound.py`, add `test_clarify_long_choices_posts_numbered_sel
 - [ ] **Step 4: Run the full suite.** Expected: all pass.
 - [ ] **Step 5: Commit** `Select options over 256 chars: numbered values, full choices in body (RET-308 T1)`.
 
-### Task 2: Client `summary` + presentation builders
+### Task 2: Client `summary` + presentation builders — RET-313
 
 **Files:**
 - Modify: `hermes_linear/linear_client.py` (`update_session` gains `summary`; new `QUERY_PRESENTATION` + `presentation_snapshot`)
@@ -105,7 +105,7 @@ In `test_adapter_outbound.py`, add `test_clarify_long_choices_posts_numbered_sel
 - [ ] **Step 4: Suite green.**
 - [ ] **Step 5: Commit** `Presentation builders and session summary/snapshot client calls (RET-308 T2)`.
 
-### Task 3: Session title on delegation sessions
+### Task 3: Session title on delegation sessions — RET-314
 
 **Files:**
 - Modify: `hermes_linear/models.py` (new `SetTitle`)
@@ -128,7 +128,7 @@ In `test_adapter_outbound.py`, add `test_clarify_long_choices_posts_numbered_sel
 - [ ] **Step 4: Suite green.**
 - [ ] **Step 5: Commit** `Title delegation sessions "<ID> · <title>" once (RET-308 T3)`.
 
-### Task 4: Superpowers mark and plan rebuild
+### Task 4: Superpowers mark and plan rebuild — RET-315
 
 **Files:**
 - Modify: `hermes_linear/store.py` (table `superpowers_sessions`; `mark_superpowers(sid, issue_id)`, `is_superpowers(sid) -> bool`, `newest_delegation_session(issue_id) -> SessionRow | None`)
@@ -159,7 +159,7 @@ In `test_adapter_outbound.py`, add `test_clarify_long_choices_posts_numbered_sel
 - [ ] **Step 4: Suite green.**
 - [ ] **Step 5: Commit** `Superpowers sessions: plugin-derived plan, todo plan suppressed (RET-308 T4)`.
 
-### Task 5: PR link on the session
+### Task 5: PR link on the session — RET-316
 
 **Files:**
 - Modify: `hermes_linear/tools_attach.py` (`_attach` URL branch)
@@ -180,7 +180,7 @@ In `test_adapter_outbound.py`, add `test_clarify_long_choices_posts_numbered_sel
 - [ ] **Step 4: Suite green.**
 - [ ] **Step 5: Commit** `PR link added to the session on attach and on PR attachment webhooks (RET-308 T5)`.
 
-### Task 6: `continue` on agent commentary
+### Task 6: `continue` on agent commentary — RET-317
 
 **Files:**
 - Modify: `hermes_linear/outbound.py:302-374` (`_classify`/`send`), `:250-253` (`_suppressed`)
@@ -202,7 +202,7 @@ In `test_adapter_outbound.py`, add `test_clarify_long_choices_posts_numbered_sel
 - [ ] **Step 4: Suite green.**
 - [ ] **Step 5: Commit** `Agent commentary posts as continue responses (RET-308 T6)`.
 
-### Task 7: Dismissal, un-delegation and stop paths
+### Task 7: Dismissal, un-delegation and stop paths — RET-318
 
 **Files:**
 - Modify: `hermes_linear/models.py` (`Interrupt` gains `dismissed: bool = False`, `only_if_busy: bool = False`)
@@ -224,7 +224,7 @@ In `test_adapter_outbound.py`, add `test_clarify_long_choices_posts_numbered_sel
 - [ ] **Step 4: Suite green.**
 - [ ] **Step 5: Commit** `Dismissal stops without a reply; un-delegation stops only busy sessions; stop-path tests (RET-308 T7)`.
 
-### Task 8: Docs
+### Task 8: Docs — RET-319
 
 **Files:**
 - Modify: `README.md` (behaviour table rows: title, plan, PR link, commentary, dismissal, long options)
