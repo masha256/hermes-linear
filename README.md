@@ -73,9 +73,9 @@ A write outside the ticket asks first, with **Allow once** / **Deny**:
 | Attach a GitHub PR to a delegated ticket, or have the agent attach one | The session shows a "Pull request" link to it, and a build session's checklist marks the Pull request entry done. |
 | Watch a turn in progress | What the agent says between tool calls appears as replies, and the session stays active until the final answer. |
 | Press **Stop** | The running turn stops, and the agent says what it finished. |
-| Dismiss the agent session | The running turn stops without a reply, and nothing more is posted there until you prompt it again. |
+| Dismiss the agent session | The running turn stops without a reply, and no replies, thoughts, actions, errors or questions are posted there (title, checklist and link updates still go out). A new turn clears this, but a prompt on a session Linear still marks dismissed is stopped too. |
 | Answer an approval or question pick-list | The agent carries on. Free text never counts as approving a risky action. |
-| Get a question whose options are too long for a pick-list | Options over Linear's 256-character limit are numbered and shortened, with the full choices listed in the question. Picking one gives the agent the full choice. |
+| Get a question whose options are too long for a pick-list | Once any option is over Linear's 256-character limit, all options are numbered and shortened, and the full choices are listed in the question. Picking one gives the agent the full choice. |
 | The agent wants to write outside its ticket tree | It asks with an **Allow once / Deny** pick-list first. See [Write scope](#write-scope). |
 | Ask the agent in Slack, Telegram, the CLI or cron to change a ticket | Hermes asks in that chat first. See [Outside a Linear session](#outside-a-linear-session). |
 | Remove the delegation | Any running turn stops. Re-delegating resumes the same session, unless the ticket is Done or Canceled. |

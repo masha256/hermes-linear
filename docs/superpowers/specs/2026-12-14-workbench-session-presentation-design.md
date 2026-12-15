@@ -39,6 +39,7 @@ wording is kept in parentheses there):
 |---|---|---|
 | R2 | §6 | The re-post body also lists the full choices when values were shortened. |
 | R3 | §1.4 | The `Blocked` label is matched case-insensitively. |
+| R4 | §1.3, §1.5 | `presentation_snapshot` raises `LinearError` `NOT_FOUND` for a missing issue, so a failed read never builds a fresh plan over a real one. |
 | R5 | §2 | The title write waits for the turn's ack (bounded) and is bounded itself; it never goes through the ack writer. |
 | R6 | §1.1, §1.2, §3.1 | A successful sync tool or task-state call also marks the session (a PR attach did too, until R16). |
 | R7 | §1.2 | The plan snapshot read is bounded at 30 s; a queue reset clears the pending flag. |
@@ -48,8 +49,9 @@ wording is kept in parentheses there):
 | R11 | §4 | Commentary = `_interim_send` and resolved via `reply_to_message_id`. |
 | R13 | §5.1 | A new turn clears the dismissed flag. |
 | R14 | §5.1 | Another session action interrupts only with `dismissedAt` set (replaces "any other action"). |
-| R15 | §5.1 | Nothing is posted to a dismissed session until a new turn. |
+| R15 | §5.1 | No activities (replies, thoughts, actions, errors, questions) are posted to a dismissed session until a new turn; title, checklist and link updates still go out. |
 | R16 | §1.1, §1.2, §3.1 | A PR attach never marks a session; it rebuilds only sessions already marked (amends R6 for the attach). |
+| R17 | §5.1 | A `created`/`prompted` event on a session whose `dismissedAt` is set still interrupts (no turn), and logs one WARNING with the sid and action, no content. |
 
 ## Facts measured before the design (2026-12-14, on this session `2b23d741…`)
 
@@ -237,8 +239,10 @@ a denied actor gets neither the link nor the context.
 
 - Router: an `AgentSessionEvent` whose action is not `created` or `prompted` becomes
   `Interrupt(sid, dismissed=True)` only when its `agentSession.dismissedAt` is set;
-  otherwise it is logged and ignored. A `prompted` event with `dismissedAt` set
-  interrupts instead of starting a turn. A self-stop on the app's own presentation writes
+  otherwise it is logged and ignored. A `created` or `prompted` event with `dismissedAt`
+  set interrupts instead of starting a turn, and logs one WARNING with the sid and the
+  action, no content (ruling R17), so a prompt on a session Linear still marks dismissed
+  is stopped, never silently. A self-stop on the app's own presentation writes
   would break every build, and the delegate-removed update (§5.2) still stops delegation
   sessions (amended during implementation, ruling R14; was: "an `AgentSessionEvent`
   whose action is not `created` or `prompted`, or any such event whose
@@ -252,11 +256,14 @@ a denied actor gets neither the link nor the context.
   idle path (`turns.py` today) nor from `Outbound._answer_stopped` after the gateway's
   stop. A `dismissed` set on `Outbound`, keyed by agent session, suppresses both. The
   stopped turn is still marked answered, so no fallback or error activity follows.
-- While a session is in that set, nothing at all is posted to it: every thought, action,
-  commentary, response and error is dropped with a DEBUG log (added during
-  implementation, ruling R15).
+- While a session is in that set, no activities (replies, thoughts, actions, errors,
+  questions) are posted to it: each thought, action, commentary, response, error and
+  elicitation is dropped with a DEBUG log. Title, checklist and link updates still go out
+  (added during implementation, ruling R15; was: "nothing at all is posted to it").
 - A new turn of the session (a later prompt) clears the flag, so a re-prompted session
-  gets "Stopped." again on a later stop (added during implementation, ruling R13).
+  gets "Stopped." again on a later stop (added during implementation, ruling R13). A
+  prompt whose session still has `dismissedAt` set starts no turn, so it does not clear
+  the flag; it is stopped and logged (ruling R17).
 - A dismissal that removes the delegate also arrives as the delegate-removed Issue
   update (§5.2). Both paths may run; the second finds nothing in flight or queued.
 
@@ -342,8 +349,9 @@ response on the stopped session and no later activity:
 (This section listed three items to verify; their results follow.)
 
 - Commentary (Task 6 Step 0, Hermes `a428f5344f`, probe through the real gateway code):
-  commentary sends carry `reply_to_message_id` and `_interim_send`; no gateway status send
-  (stuck warning, background review, approval text) carries `reply_to_message_id`, in
+  commentary sends carry `reply_to_message_id` and `_interim_send`; on Linear, no gateway
+  status send (stuck warning, background review, approval text) carries
+  `reply_to_message_id` (Feishu status sends do), in
   ticket chats and mention threads alike. The discriminator is both markers plus
   `via == "reply_to_message_id"` (§4, ruling R11). Recorded in
   `docs/hermes-integration-notes.md` Q1.

@@ -1324,6 +1324,48 @@ async def test_pr_attachment_link_failure_logged(env, plan_requests, caplog):
     assert plan_requests == [(D_SID, D_ISSUE)]  # the rebuild doesn't depend on the link
 
 
+async def test_link_pr_failure_after_sid_names_session(env, monkeypatch, caplog):
+    """A failure once the session is known names the sid plus the error type."""
+    from hermes_linear.models import LinkPR
+
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+
+    def boom(sid, issue):
+        raise ValueError("secret detail")
+
+    monkeypatch.setattr(a.plans, "request", boom)
+    store.mark_superpowers(D_SID, D_ISSUE)
+    with caplog.at_level(logging.WARNING):
+        await a._execute(LinkPR(D_ISSUE, PR_URL), {})  # never raises
+        await a.wait_idle()
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "PR link" in r.getMessage()]
+    assert warns == [f"linear: PR link for session {D_SID} failed: ValueError"]
+    assert "secret detail" not in caplog.text
+
+
+async def test_link_pr_failure_before_sid_names_issue(env, plan_requests, monkeypatch,
+                                                      caplog):
+    """A failure before any sid is known names the issue id and says so."""
+    from hermes_linear.models import LinkPR
+
+    a, client, gw, store, order = env
+
+    def boom(issue):
+        raise KeyError("secret detail")
+
+    monkeypatch.setattr(store, "newest_delegation_session", boom)
+    with caplog.at_level(logging.WARNING):
+        await a._execute(LinkPR("I-x", PR_URL), {})  # never raises
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "PR link" in r.getMessage()]
+    assert warns == ["linear: PR link for issue I-x failed before its session was known "
+                     "(session lookup): KeyError"]
+    assert "secret detail" not in caplog.text
+    assert client.links == [] and plan_requests == []
+
+
 async def test_pr_attachment_link_bounded(env, plan_requests, monkeypatch, caplog):
     from hermes_linear import presentation
 

@@ -188,6 +188,8 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
             return [Ignore(f"unhandled agent session action {action!r}")]
         return [Interrupt(sid, dismissed=True)]
     if sid and session.get("dismissedAt"):  # §5.1: a dismissed session never starts a turn
+        # R17: never silent. One WARNING with the sid and action only, never content.
+        log.warning("linear: %s on dismissed session %s: stopped, no turn", action, sid)
         return [Interrupt(sid, dismissed=True)]
 
     store = ctx.store

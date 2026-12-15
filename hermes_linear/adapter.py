@@ -564,6 +564,7 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         store = self._store
         if store is None:
             return
+        sid: str | None = None
         try:
             newest = store.newest_delegation_session(d.issue_id)
             if newest is None:
@@ -574,8 +575,12 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if store.is_superpowers(sid):
                 self.plans.request(sid, d.issue_id)
         except Exception as exc:  # noqa: BLE001 - a presentation write never fails an event
-            log.warning("linear: PR link for issue %s failed: %s", d.issue_id,
-                        type(exc).__name__)
+            if sid is not None:
+                log.warning("linear: PR link for session %s failed: %s", sid,
+                            type(exc).__name__)
+            else:
+                log.warning("linear: PR link for issue %s failed before its session was "
+                            "known (session lookup): %s", d.issue_id, type(exc).__name__)
 
     def _session_controls(self, agent_session_id: str) -> list:
         store = self._store

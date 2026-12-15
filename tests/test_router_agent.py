@@ -282,6 +282,25 @@ async def test_dismissed_session_interrupts_instead_of_turn(ctx, store, fixture)
     assert await route(ev, ctx) == [Interrupt(sid, dismissed=True)]
 
 
+@pytest.mark.parametrize("fixture", ["mention", "prompted"])
+async def test_dismissed_session_prompt_warns_once(ctx, store, caplog, fixture):
+    """R17: a created/prompted event on a dismissed session is stopped, never silently:
+    one WARNING with the sid and the action, no content."""
+    ev = copy.deepcopy({"mention": MENTION, "prompted": PROMPTED}[fixture])
+    ev["agentSession"]["dismissedAt"] = "2026-12-14T10:00:00.000Z"
+    ev["agentSession"]["summary"] = SENTINEL
+    if "agentActivity" in ev:
+        ev["agentActivity"]["content"]["body"] = SENTINEL
+    sid = ev["agentSession"]["id"]
+    with caplog.at_level("WARNING", logger="hermes_linear.router"):
+        assert await route(ev, ctx) == [Interrupt(sid, dismissed=True)]
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert sid in msg and ev["action"] in msg
+    assert SENTINEL not in caplog.text
+
+
 async def test_dismissed_at_null_is_not_a_dismissal(ctx):
     ev = copy.deepcopy(MENTION)
     ev["agentSession"]["dismissedAt"] = None
