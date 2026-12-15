@@ -456,6 +456,90 @@ async def test_interrupt_drops_queued_turns(env):
     assert [e.text for e in gw.events if e.text != "/stop"] == [gw.events[0].text]
 
 
+# ------------------------------------- dismissal / un-delegation (RET-308 §5.1, §5.2)
+
+
+def undelegated_event(issue=D_ISSUE):
+    ev = copy.deepcopy(ISSUE_DELEGATED)
+    ev["data"]["id"] = issue
+    ev["data"].pop("delegateId", None)
+    ev["data"].pop("delegate", None)
+    ev["updatedFrom"] = {"delegateId": APP}
+    return ev
+
+
+def dismissal(sid=D_SID, issue=D_ISSUE):
+    ev = prompted(sid, issue, "", "act-dismiss")
+    ev["action"] = "updated"
+    ev["agentSession"]["dismissedAt"] = "2026-12-14T10:00:00.000Z"
+    return ev
+
+
+async def test_has_work_inflight_and_queued(env):
+    a, client, gw, store, order = env
+    assert a.turns.has_work(D_SID) is False
+    await deliver(a, DELEGATION)
+    assert a.turns.has_work(D_SID) is True  # in flight
+    await deliver(a, prompted(D_SID, D_ISSUE, "more", "act-2"))  # queued behind it
+    a.turns.inflight.clear()  # only the queued turn is left
+    assert a.turns.has_work(D_SID) is True
+    a.turns.queues.clear()
+    assert a.turns.has_work(D_SID) is False
+    assert a.turns.has_work("someone-else") is False
+
+
+async def test_undelegation_of_idle_session_posts_nothing(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    await complete(a, gw.events[0])
+    n_events, n_acts = len(gw.events), len(client.activities)
+    await deliver(a, undelegated_event())
+    assert store.ticket(D_ISSUE).mode == "untouched"
+    assert len(gw.events) == n_events  # no /stop
+    assert len(client.activities) == n_acts  # no "Stopped."
+
+
+async def test_undelegation_of_busy_session_stops_it(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    await deliver(a, undelegated_event())
+    assert gw.events[-1].text == "/stop"
+    await complete(a, gw.events[0], ProcessingOutcome.CANCELLED)
+    assert [(s, c["body"]) for s, c, *_ in client.activities if c["type"] == "response"] == [
+        (D_SID, "Stopped.")]
+
+
+async def test_dismissal_of_unknown_session_is_quiet(env):
+    a, client, gw, store, order = env
+    await deliver(a, dismissal("never-seen", "issue-never-seen"))
+    await a.wait_idle()
+    assert gw.events == [] and client.activities == []
+
+
+async def test_dismissal_of_idle_session_posts_nothing(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    await complete(a, gw.events[0])
+    n_acts = len(client.activities)
+    await deliver(a, dismissal())
+    assert len(client.activities) == n_acts
+
+
+async def test_new_turn_clears_dismissal(env):
+    """A dismissed session that is prompted again (no dismissedAt) answers /stop again."""
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    await complete(a, gw.events[0])
+    await deliver(a, dismissal())
+    assert D_SID in a.outbound.dismissed
+    await deliver(a, prompted(D_SID, D_ISSUE, "again", "act-2"))
+    assert D_SID not in a.outbound.dismissed
+    n = len(client.activities)
+    await deliver(a, prompted(D_SID, D_ISSUE, "", "act-stop", signal="stop"))
+    await complete(a, gw.events[-2], ProcessingOutcome.CANCELLED)
+    assert [c.get("body") for s, c, *_ in client.activities[n:]] == ["Stopped."]
+
+
 # ------------------------------------------------------- delegation timer
 
 

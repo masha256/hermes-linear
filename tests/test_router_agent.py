@@ -209,6 +209,60 @@ async def test_prompted_stop_signal_interrupts(ctx, store):
     assert await route(ev, ctx) == [Interrupt(M_SID)]
 
 
+# ------------------------------------------------- dismissal (RET-308 §5.1)
+
+SENTINEL = "SECRET-BODY-SENTINEL-308"
+
+
+@pytest.mark.parametrize("action", ["updated", "dismissed", "removed", None])
+async def test_other_action_dismisses_and_warns_keys_only(ctx, store, caplog, action):
+    ev = copy.deepcopy(PROMPTED)
+    ev["action"] = action
+    ev["agentSession"]["dismissedAt"] = "2026-12-14T10:00:00.000Z"
+    ev["agentSession"]["summary"] = SENTINEL
+    ev["agentActivity"]["content"]["body"] = SENTINEL
+    with caplog.at_level("WARNING", logger="hermes_linear.router"):
+        out = await route(ev, ctx)
+    assert out == [Interrupt(M_SID, dismissed=True)]
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert repr(action) in msg
+    assert repr(sorted(ev["agentSession"])) in msg
+    assert repr(sorted(ev["agentActivity"])) in msg
+    assert SENTINEL not in caplog.text
+    assert store.session(M_SID) is None  # nothing recorded for a dismissal
+
+
+async def test_other_action_without_activity_uses_session_id(ctx, caplog):
+    ev = {"type": "AgentSessionEvent", "action": "updated",
+          "agentSession": {"id": "s-x", "issueId": "i-x"}}
+    with caplog.at_level("WARNING", logger="hermes_linear.router"):
+        assert await route(ev, ctx) == [Interrupt("s-x", dismissed=True)]
+    assert "[]" in caplog.text  # agentActivity keys: none
+
+
+async def test_other_action_without_session_id_ignored(ctx):
+    ev = {"type": "AgentSessionEvent", "action": "updated", "agentSession": {}}
+    out = await route(ev, ctx)
+    assert len(out) == 1 and isinstance(out[0], Ignore)
+
+
+@pytest.mark.parametrize("fixture", ["mention", "delegation", "prompted"])
+async def test_dismissed_session_interrupts_instead_of_turn(ctx, store, fixture):
+    ev = copy.deepcopy({"mention": MENTION, "delegation": DELEGATION,
+                        "prompted": PROMPTED}[fixture])
+    ev["agentSession"]["dismissedAt"] = "2026-12-14T10:00:00.000Z"
+    sid = ev["agentSession"]["id"]
+    assert await route(ev, ctx) == [Interrupt(sid, dismissed=True)]
+
+
+async def test_dismissed_at_null_is_not_a_dismissal(ctx):
+    ev = copy.deepcopy(MENTION)
+    ev["agentSession"]["dismissedAt"] = None
+    assert len(_turns(await route(ev, ctx))) == 1
+
+
 async def test_prompted_with_pending_control_resolves(ctx, store):
     await route(copy.deepcopy(MENTION), ctx)
     store.put_control("req-1", "clarify", M_SID, 1, ["a", "b"])
@@ -309,6 +363,8 @@ async def test_undelegate_interrupts_and_untouches(ctx, store):
     assert out[-1] == SetMode(issue_id=ISSUE, mode="untouched", generation=2)
     assert sorted(d.agent_session_id for d in out[:-1]) == ["s1", "s2"]
     assert all(isinstance(d, Interrupt) for d in out[:-1])
+    # RET-308 §5.2: only busy sessions are stopped; the adapter checks the engine.
+    assert all(d.only_if_busy and not d.dismissed for d in out[:-1])
 
 
 async def test_undelegate_to_other_user(ctx, store):
@@ -419,7 +475,8 @@ async def test_denied_undelegate_still_interrupts(store):
     store.set_mode(ISSUE, "delegated", 1)
     store.record_session("s1", ISSUE, "c1", "delegation")
     out = await route(_delegate_event(APP, None), ctx)
-    assert out == [Interrupt("s1"), SetMode(issue_id=ISSUE, mode="untouched", generation=1)]
+    assert out == [Interrupt("s1", only_if_busy=True),
+                   SetMode(issue_id=ISSUE, mode="untouched", generation=1)]
 
 
 # ------------------------------------------------- task sub-tickets (RET-107)

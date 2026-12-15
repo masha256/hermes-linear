@@ -22,6 +22,7 @@ exempt from the allowlist; denied humans are dropped.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -47,6 +48,8 @@ from .models import (
 )
 from .presentation import GITHUB_PR_RE, session_title
 from .store import SessionRow, Store, Ticket
+
+log = logging.getLogger(__name__)
 
 ACK_TEXT = "On it"
 DEFAULT_AUTHOR = "Linear user"
@@ -170,14 +173,23 @@ def _session_key(row: SessionRow | None, ticket: Ticket) -> tuple[str, str | Non
 
 async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision]:
     action = event.get("action")
-    if action not in ("created", "prompted"):
-        return [Ignore(f"unhandled agent session action {action!r}")]
-
-    store = ctx.store
     session = _d(event.get("agentSession"))
     activity = _d(event.get("agentActivity"))
-    issue = _d(session.get("issue"))
     sid = session.get("id") or activity.get("agentSessionId")
+    if action not in ("created", "prompted"):
+        # RET-308 §5.1: treated as a dismissal. Keys only, never content: this shows what
+        # Linear really sends.
+        log.warning("linear: unhandled agent session action %r (agentSession keys %s, "
+                    "agentActivity keys %s); stopping the session without a reply",
+                    action, sorted(session), sorted(activity))
+        if not sid:
+            return [Ignore(f"unhandled agent session action {action!r} without session")]
+        return [Interrupt(sid, dismissed=True)]
+    if sid and session.get("dismissedAt"):  # §5.1: a dismissed session never starts a turn
+        return [Interrupt(sid, dismissed=True)]
+
+    store = ctx.store
+    issue = _d(session.get("issue"))
     issue_id = session.get("issueId") or issue.get("id")
     if not sid or not issue_id:
         return [Ignore("agent session event without session or issue")]
@@ -532,8 +544,10 @@ async def _delegate_change(
         gen = _delegation_generation(ticket, state_type or ticket.state_type)
         return [SetMode(issue_id, "delegated", gen), AwaitDelegation(issue_id, DELEGATION_WAIT_S)]
     if old == me and new != me:  # §6.4 un-delegated
+        # RET-308 §5.2: only sessions with a turn in flight or queued are stopped.
         interrupts: list[Decision] = [
-            Interrupt(s.agent_session_id) for s in ctx.store.sessions_for_issue(issue_id)
+            Interrupt(s.agent_session_id, only_if_busy=True)
+            for s in ctx.store.sessions_for_issue(issue_id)
         ]
         return interrupts + [SetMode(issue_id, "untouched", ticket.generation)]
     return []

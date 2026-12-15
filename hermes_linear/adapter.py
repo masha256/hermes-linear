@@ -533,9 +533,15 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         elif isinstance(d, LinkPR):
             self._link_pr(d)
         elif isinstance(d, Interrupt):
+            sid = d.agent_session_id
+            if d.only_if_busy and not self.turns.has_work(sid):
+                log.debug("linear: un-delegation: session %s idle, nothing to stop", sid)
+                return  # RET-308 §5.2: an idle session gets no "Stopped."
             # Drop pending questions first: the stop's own response must not re-post them.
-            self.opener.drop_pending(self._session_controls(d.agent_session_id))
-            self.turns.interrupt(d.agent_session_id)
+            self.opener.drop_pending(self._session_controls(sid))
+            if d.dismissed:  # §5.1: before interrupting, so the gateway-stop path sees it
+                self.outbound.dismissed.add(sid)
+            self.turns.interrupt(sid, dismissed=d.dismissed)
         elif isinstance(d, Refuse):
             await self._post_ack(d.agent_session_id, renderer.error(d.text))
         elif isinstance(d, Reply):
@@ -583,6 +589,8 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _enqueue_turn(self, d: StartTurn, *, human: bool = False) -> asyncio.Task:
         self.opener.cancel_delegation_timer(d.issue_id)
+        # A session prompted again after a dismissal is live again: its stops are answered.
+        self.outbound.dismissed.pop(d.agent_session_id, None)
         return self.turns.enqueue(d, human=human)
 
     async def _post_ack(self, sid: str, content: dict, **kw) -> bool:

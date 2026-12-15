@@ -223,6 +223,7 @@ class Outbound:
         self.url_set = _Bounded()  # agent sessions whose link was set
         self.retired_stops = _Bounded()  # synthesized stop ids already handled
         self.stop_skipped = _Bounded()  # stopped turn mids whose Stopped. a response replaced
+        self.dismissed = _Bounded()  # agent sessions dismissed in Linear: stop without reply
         self.writes = _SessionWrites(lambda coro: self.a._spawn(coro))
         self.elicited: dict[str, dict[str, str]] = {}  # agent session -> {request id: turn mid}
 
@@ -433,6 +434,8 @@ class Outbound:
             self.stop_skipped.add(mid)  # answered, unless that response write fails
             return
         self.responded.add(mid)
+        if sid in self.dismissed:  # RET-308 §5.1: answered, but nothing is posted
+            return
         self._respond(sid, renderer.response(STOPPED_TEXT), timeout_s=ACK_TIMEOUT_S)
 
     def turn_finished(self, found: tuple[Key, Turn] | None, outcome: ProcessingOutcome) -> None:

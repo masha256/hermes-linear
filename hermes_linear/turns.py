@@ -416,8 +416,11 @@ class TurnEngine:
 
     # ------------------------------------------------------------ stop (Q6)
 
-    def interrupt(self, agent_session_id: str) -> None:
-        """Drop the session's queued turns; stop its in-flight turn. Never awaits Linear."""
+    def interrupt(self, agent_session_id: str, *, dismissed: bool = False) -> None:
+        """Drop the session's queued turns; stop its in-flight turn. Never awaits Linear.
+
+        ``dismissed`` (RET-308 §5.1): nothing is posted on the idle path; the gateway-stop
+        path is silenced by ``Outbound.dismissed``, which the caller sets first."""
         for key in list(self.queues):
             queue = self.queues[key]
             for t in queue:
@@ -441,9 +444,16 @@ class TurnEngine:
                 self._free(key, turn)
         # Design decision: a stop in thread B while thread A's turn runs in the shared ticket
         # session only drops B's queued turns. Otherwise Linear would hang in "stopping".
-        if not gateway_stop:
+        if not gateway_stop and not dismissed:
             self._spawn(self._post_response(agent_session_id, renderer.response(STOPPED_TEXT),
                                             timeout_s=ACK_TIMEOUT_S))
+
+    def has_work(self, agent_session_id: str) -> bool:
+        """The session has a turn in flight or queued (RET-308 §5.2)."""
+        return any(t.decision.agent_session_id == agent_session_id
+                   for t in self.inflight.values()) or any(
+            t.decision.agent_session_id == agent_session_id
+            for queue in self.queues.values() for t in queue)
 
     async def _send_stop(self, key: Key, turn: Turn) -> None:
         d = turn.decision
