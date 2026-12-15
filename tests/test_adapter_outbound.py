@@ -16,8 +16,8 @@ import time
 import pytest
 
 from test_adapter_inbound import (  # noqa: F401  (also registers the linear platform)
-    D_ISSUE, D_SID, DELEGATION, HUMAN, ISSUE_DELEGATED, M_ISSUE, M_SID, MENTION, TEAM, FakeClient,
-    FakeListener, Gateway, complete, deliver, make_settings, prompted,
+    APP, D_ISSUE, D_SID, DELEGATION, HUMAN, ISSUE_DELEGATED, M_ISSUE, M_SID, MENTION, TEAM,
+    FakeClient, FakeListener, Gateway, complete, deliver, make_settings, prompted,
 )
 from gateway.config import PlatformConfig
 from gateway.platforms import base as base_mod
@@ -28,9 +28,14 @@ from hermes_linear import constants, hooks
 from hermes_linear import outbound as outbound_mod
 from hermes_linear import sessions_open as sessions_open_mod
 from hermes_linear.adapter import ADAPTERS, LinearAdapter
+from hermes_linear.presentation import build_plan
 from hermes_linear.store import Store
 
 D_CHAT = f"{D_ISSUE}:1"
+# A superpowers ticket mid-build: the app's spec, one task started.
+SNAP = {"documents": [{"title": "Spec: Design", "creator_id": APP}],
+        "children": [{"title": "T1 · Build", "state_type": "started", "labels": []}],
+        "attachments": []}
 
 
 # ----------------------------------------------------------------- fakes
@@ -50,6 +55,16 @@ class OutClient(FakeClient):
         self.team_label_list: list[dict] = [{"id": "lb-blocked", "name": "Blocked"}]
         self.issue_labels: dict[str, list[str]] = {}
         self.issue_updates: list[tuple[str, dict]] = []
+        # presentation_snapshot (RET-308 superpowers plan)
+        self.pres_snapshot: dict = copy.deepcopy(SNAP)
+        self.pres_reads: list[str] = []
+        self.pres_error: Exception | None = None
+
+    async def presentation_snapshot(self, issue_id):
+        self.pres_reads.append(issue_id)
+        if self.pres_error is not None:
+            raise self.pres_error
+        return copy.deepcopy(self.pres_snapshot)
 
     async def issue_get(self, issue_id):
         labels = [lb for lb in self.team_label_list
@@ -737,6 +752,167 @@ async def test_todo_updates_plan(env, session_env):
     await settle(a)
     assert client.updates[1:] == [(D_SID, [{"content": "Ship", "status": "pending"}], None)]
     assert acts(client, "action") == []  # the plan is the todo's rendering
+
+
+# ------------------------------------------------- superpowers plan (RET-308 §1.1, §1.2, §1.5)
+
+
+def _plans(client, sid=None):
+    return [(s, p) for s, p, _u in client.updates
+            if p is not None and (sid is None or s == sid)]
+
+
+def _skill_view(name="linear:manage-superpowers", status="ok", cid="sv1"):
+    hooks.on_post_tool_call("skill_view", {"name": name},
+                            json.dumps({"success": True, "name": name}), "t",
+                            tool_call_id=cid, status=status)
+
+
+def _sync(tool="linear_sync_plan", ok=True, cid="s1"):
+    hooks.on_post_tool_call(tool, {"issue": "RET-1"}, json.dumps({"ok": ok}), "t",
+                            tool_call_id=cid, status="ok")
+
+
+async def _delegated(a, gw, session_env):
+    await deliver(a, DELEGATION)
+    session_env(platform="linear", message_id=gw.events[0].message_id, chat_id=D_CHAT)
+
+
+async def test_skill_view_marks_and_rebuilds(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    _skill_view()
+    await settle(a)
+    assert store.is_superpowers(D_SID) is True
+    assert client.pres_reads == [D_ISSUE]
+    assert _plans(client) == [(D_SID, build_plan(SNAP, APP))]
+
+
+async def test_skill_view_other_skill_ignored(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    _skill_view(name="linear:other-skill", cid="sv1")
+    _skill_view(name="linear:manage-superpowers", status="error", cid="sv2")  # failed load
+    await settle(a)
+    assert store.is_superpowers(D_SID) is False
+    assert client.pres_reads == [] and _plans(client) == []
+
+
+async def test_sync_tools_rebuild_only_on_ok(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    for i, tool in enumerate(sorted(outbound_mod.REBUILD_TOOLS)):
+        _sync(tool, ok=True, cid=f"ok{i}")
+        await settle(a)
+    assert sorted(outbound_mod.REBUILD_TOOLS) == [
+        "linear_sync_plan", "linear_sync_spec", "linear_task_state"]
+    assert client.pres_reads == [D_ISSUE] * 3
+    assert len(_plans(client, D_SID)) == 3
+    _sync("linear_sync_spec", ok=False, cid="bad1")
+    hooks.on_post_tool_call("linear_task_state", {}, "not json", "t", tool_call_id="bad2")
+    hooks.on_post_tool_call("linear_comment", {}, json.dumps({"ok": True}), "t",
+                            tool_call_id="bad3")  # not a rebuild tool
+    await settle(a)
+    assert client.pres_reads == [D_ISSUE] * 3
+    assert store.is_superpowers(D_SID) is False  # a sync never marks
+
+
+async def test_todo_suppressed_for_superpowers_session(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    todo = json.dumps({"todos": [{"id": "1", "content": "Write tests", "status": "pending"}]})
+    hooks.on_post_tool_call("todo", {}, todo, "t", tool_call_id="c1")
+    await settle(a)
+    assert _plans(client) == [(D_SID, [{"content": "Write tests", "status": "pending"}])]
+    _skill_view()
+    await settle(a)
+    n = len(client.updates)
+    hooks.on_post_tool_call("todo", {}, todo, "t", tool_call_id="c2")
+    await settle(a)
+    assert client.updates[n:] == []  # the superpowers plan stands
+    assert all(c["action"] != "todo" for _s, c in acts(client, "action"))  # still returns early
+
+
+async def test_rebuild_coalesces(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    for _ in range(3):
+        a.plans.request(D_SID, D_ISSUE)  # all before the queue drains
+    await settle(a)
+    assert client.pres_reads == [D_ISSUE]
+    assert len(_plans(client, D_SID)) == 1
+    a.plans.request(D_SID, D_ISSUE)  # drained: a new request reads again
+    await settle(a)
+    assert client.pres_reads == [D_ISSUE] * 2
+
+
+async def test_rebuild_coalesces_hook_events(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    for i in range(3):
+        _sync(cid=f"c{i}")
+    await settle(a)
+    assert client.pres_reads == [D_ISSUE]
+
+
+async def test_rebuild_also_targets_delegation_session(env, session_env):
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    store.record_session("sess-d-sp", M_ISSUE, None, "delegation")
+    store.mark_superpowers("sess-d-sp", M_ISSUE)
+    session_env(platform="linear", message_id="", chat_id=M_ISSUE, thread_id=M_SID)
+    _sync()
+    await settle(a)
+    assert sorted(s for s, _p in _plans(client)) == sorted([M_SID, "sess-d-sp"])
+    assert client.pres_reads == [M_ISSUE, M_ISSUE]
+
+
+async def test_rebuild_skips_unmarked_delegation_session(env, session_env):
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    store.record_session("sess-d-plain", M_ISSUE, None, "delegation")
+    session_env(platform="linear", message_id="", chat_id=M_ISSUE, thread_id=M_SID)
+    _sync()
+    await settle(a)
+    assert [s for s, _p in _plans(client)] == [M_SID]
+
+
+async def test_new_delegation_session_not_marked_by_old(env, session_env):
+    """Review Focus 2: the mark is per agent session; a re-delegation's new session is
+    not a superpowers session because its predecessor was."""
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    store.record_session("sess-d-old", M_ISSUE, None, "delegation")
+    store.mark_superpowers("sess-d-old", M_ISSUE)
+    store.record_session("sess-d-new", M_ISSUE, None, "delegation")  # re-delegated
+    assert store.is_superpowers("sess-d-new") is False
+    session_env(platform="linear", message_id="", chat_id=M_ISSUE, thread_id=M_SID)
+    _sync()
+    await settle(a)
+    assert [s for s, _p in _plans(client)] == [M_SID]  # neither delegation session
+
+
+async def test_rebuild_failure_logged(env, session_env, caplog):
+    from hermes_linear.linear_client import LinearError
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    for i, err in enumerate([LinearError("gone", code="NOT_FOUND"),
+                             RuntimeError("secret detail")]):
+        client.pres_error = err
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="hermes_linear"):
+            _sync(cid=f"c{i}")
+            await settle(a)
+        warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warns) == 1, warns
+        assert D_SID in warns[0] and type(err).__name__ in warns[0]
+        assert "secret detail" not in warns[0] and "gone" not in warns[0]
+    assert _plans(client) == []  # the stored plan is untouched
+    # The session's queue still works after the failures.
+    client.pres_error = None
+    _sync(cid="c9")
+    await settle(a)
+    assert _plans(client) == [(D_SID, build_plan(SNAP, APP))]
 
 
 async def test_external_url_once():

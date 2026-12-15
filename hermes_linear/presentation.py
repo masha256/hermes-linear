@@ -2,13 +2,18 @@
 
 The builders here are pure: no I/O and no logging. ``build_plan`` takes the dict that
 ``LinearClient.presentation_snapshot`` returns and the app's Linear user id.
+``PlanRebuilder`` queues the read-build-write of a superpowers session's plan.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 
 from .sync import MANAGED_TITLE_RE, SYNC_TITLE_PREFIXES
+
+log = logging.getLogger(__name__)
 
 TITLE_MAX = 255
 CONTENT_MAX = 10_000
@@ -91,4 +96,57 @@ def build_plan(snap: dict, app_user_id: str) -> list[dict]:
     return plan
 
 
-__all__ = ["CONTENT_MAX", "TASK_ENTRIES_MAX", "TITLE_MAX", "build_plan", "session_title"]
+#: Bound on the snapshot read: a rebuild holds its session's write queue while it runs.
+PLAN_READ_TIMEOUT_S = 30.0
+#: Tools whose ``{"ok": true}`` result triggers a rebuild (spec §1.2).
+REBUILD_TOOLS = frozenset({"linear_sync_spec", "linear_sync_plan", "linear_task_state"})
+#: A ``skill_view`` of a skill whose name ends with this marks a superpowers session.
+SKILL_NAME_SUFFIX = "manage-superpowers"
+
+
+class PlanRebuilder:
+    """Queues superpowers plan rebuilds on the adapter's per-session write queue
+    (``adapter.outbound.writes``), so a rebuild never races the session's activities.
+
+    At most one rebuild is pending per agent session: a request while one is queued and not
+    yet started is absorbed by it. The snapshot is read when the queued write runs, never
+    when it is requested. A failed read or write logs one WARNING (session id and error type)
+    and leaves the stored plan as it was."""
+
+    def __init__(self, adapter) -> None:
+        self.a = adapter
+        self.pending: dict[str, object] = {}  # agent session -> its queued, unstarted write
+
+    def request(self, sid: str, issue_id: str) -> None:
+        """Synchronous, on the loop."""
+        if sid in self.pending:
+            return
+        if self.a._client is None or self.a._activity_writer is None:
+            return
+        token = object()
+        self.pending[sid] = token
+        fut = self.a.outbound.writes.submit(sid, lambda: self._run(sid, issue_id, token))
+        # A queue reset (disconnect) fails the write without running it: release the flag.
+        fut.add_done_callback(lambda _f: self._release(sid, token))
+
+    def _release(self, sid: str, token: object) -> None:
+        if self.pending.get(sid) is token:
+            del self.pending[sid]
+
+    async def _run(self, sid: str, issue_id: str, token: object) -> bool:
+        self._release(sid, token)  # started: a later request queues a new read
+        try:
+            client, writer, rctx = self.a._client, self.a._activity_writer, self.a._router_ctx
+            if client is None or writer is None or rctx is None:
+                return True
+            snap = await asyncio.wait_for(client.presentation_snapshot(issue_id),
+                                          PLAN_READ_TIMEOUT_S)
+            await writer.update_plan(sid, build_plan(snap, rctx.app_user_id))
+        except Exception as exc:  # noqa: BLE001 - a presentation write never fails a turn
+            log.warning("linear: plan rebuild for session %s failed: %s", sid,
+                        type(exc).__name__)
+        return True
+
+
+__all__ = ["CONTENT_MAX", "PLAN_READ_TIMEOUT_S", "REBUILD_TOOLS", "SKILL_NAME_SUFFIX",
+           "TASK_ENTRIES_MAX", "TITLE_MAX", "PlanRebuilder", "build_plan", "session_title"]

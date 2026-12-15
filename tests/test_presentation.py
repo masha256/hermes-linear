@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from hermes_linear.presentation import build_plan, session_title
+import asyncio
+from types import SimpleNamespace
+
+from hermes_linear.presentation import PlanRebuilder, build_plan, session_title
 
 APP = "app-user-1"
 STATUSES = {"pending", "inProgress", "completed", "canceled"}
@@ -185,3 +188,76 @@ def test_plan_content_capped_at_10000():
 def test_plan_entries_have_only_content_and_status():
     for e in build_plan(_snap(children=[_task(1)]), APP):
         assert set(e) == {"content", "status"}
+
+
+# -- PlanRebuilder (§1.2, §1.5) -------------------------------------------
+
+
+class _Client:
+    def __init__(self):
+        self.reads: list[str] = []
+        self.gate: asyncio.Event | None = None
+
+    async def presentation_snapshot(self, issue_id):
+        self.reads.append(issue_id)
+        if self.gate is not None:
+            await self.gate.wait()
+        return _snap(spec=True)
+
+
+class _Writer:
+    def __init__(self):
+        self.plans: list[tuple] = []
+
+    async def update_plan(self, sid, plan, **kw):
+        self.plans.append((sid, plan))
+        return True
+
+
+def _rebuilder():
+    from hermes_linear.outbound import _SessionWrites
+    tasks: list = []
+    a = SimpleNamespace(_client=_Client(), _activity_writer=_Writer(),
+                        _router_ctx=SimpleNamespace(app_user_id=APP))
+    a.outbound = SimpleNamespace(writes=_SessionWrites(
+        lambda coro: tasks.append(asyncio.ensure_future(coro)) or tasks[-1]))
+    return PlanRebuilder(a), a, tasks
+
+
+async def _drain(tasks):
+    for _ in range(5):
+        await asyncio.sleep(0)
+    await asyncio.gather(*tasks)
+
+
+async def test_rebuilder_request_while_running_queues_one_more():
+    rb, a, tasks = _rebuilder()
+    a._client.gate = asyncio.Event()
+    rb.request("S", "I")
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # the factory runs: the pending flag is cleared
+    assert a._client.reads == ["I"]
+    rb.request("S", "I")
+    rb.request("S", "I")  # absorbed by the one queued behind the running read
+    a._client.gate.set()
+    await _drain(tasks)
+    assert a._client.reads == ["I", "I"]
+    assert a._activity_writer.plans == [("S", build_plan(_snap(spec=True), APP))] * 2
+
+
+async def test_rebuilder_pending_released_when_queue_drops_it():
+    rb, a, tasks = _rebuilder()
+    rb.request("S", "I")
+    a.outbound.writes.reset()  # disconnect before the write ran
+    await _drain(tasks)
+    rb.request("S", "I")  # not absorbed by a write that will never run
+    await _drain(tasks)
+    assert a._client.reads == ["I"]
+
+
+async def test_rebuilder_noop_without_client():
+    rb, a, tasks = _rebuilder()
+    a._client = None
+    rb.request("S", "I")
+    await _drain(tasks)
+    assert a._activity_writer.plans == []

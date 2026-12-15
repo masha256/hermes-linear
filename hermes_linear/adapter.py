@@ -35,6 +35,7 @@ from .constants import ACK_TIMEOUT_S, LISTENER_ERROR_KEY
 from .linear_client import LinearClient
 from .listener import ListenerProtocolError, ProfileEndpoint, error_text, get_listener
 from .outbound import Outbound, media_text
+from .presentation import PlanRebuilder
 from .models import (AddContext, AwaitDelegation, Fatal, Ignore, Interrupt, Refuse,
                      Reply, ResolveControl, SetMode, SetTitle, StartTurn)
 from .router import RouterContext, route
@@ -126,6 +127,7 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             enqueue=self._enqueue_turn, submit=self._submit,
             wait_override=lambda: self.delegation_wait_s, spawn=self._spawn)
         self.outbound = Outbound(self)
+        self.plans = PlanRebuilder(self)  # RET-308 superpowers plan, on outbound.writes
 
     last_outcome = property(lambda self: self.turns.last_outcome)
 
