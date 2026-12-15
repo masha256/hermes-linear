@@ -109,6 +109,15 @@ class SetTitle:
 
 
 @dataclass(frozen=True)
+class LinkPR:
+    """Link a GitHub PR attached to ``issue_id`` on the ticket's newest delegation session,
+    and rebuild that session's plan if it is a superpowers session (RET-308 §3.2)."""
+
+    issue_id: str
+    url: str
+
+
+@dataclass(frozen=True)
 class AwaitDelegation:
     """Wait up to ``deadline_s`` seconds for a delegation session to arrive.
 
@@ -143,6 +152,7 @@ Decision = Union[
     Reply,
     SetMode,
     SetTitle,
+    LinkPR,
     AwaitDelegation,
     Fatal,
     Ignore,
@@ -156,6 +166,7 @@ __all__ = [
     "Fatal",
     "Ignore",
     "Interrupt",
+    "LinkPR",
     "Refuse",
     "Reply",
     "ResolveControl",

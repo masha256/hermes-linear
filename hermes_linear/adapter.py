@@ -35,8 +35,8 @@ from .constants import ACK_TIMEOUT_S, LISTENER_ERROR_KEY
 from .linear_client import LinearClient
 from .listener import ListenerProtocolError, ProfileEndpoint, error_text, get_listener
 from .outbound import Outbound, media_text
-from .presentation import PlanRebuilder
-from .models import (AddContext, AwaitDelegation, Fatal, Ignore, Interrupt, Refuse,
+from .presentation import PlanRebuilder, add_pr_link
+from .models import (AddContext, AwaitDelegation, Fatal, Ignore, Interrupt, LinkPR, Refuse,
                      Reply, ResolveControl, SetMode, SetTitle, StartTurn)
 from .router import RouterContext, route
 from .sessions_open import SessionOpener, write_session_title
@@ -530,6 +530,8 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if self._client is not None:
                 ack = self.turns.ack_for(d.agent_session_id)  # the preceding StartTurn's
                 self._spawn(write_session_title(self._client, d.agent_session_id, d.text, ack))
+        elif isinstance(d, LinkPR):
+            self._link_pr(d)
         elif isinstance(d, Interrupt):
             # Drop pending questions first: the stop's own response must not re-post them.
             self.opener.drop_pending(self._session_controls(d.agent_session_id))
@@ -548,6 +550,26 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             log.debug("linear: ignored (%s)", d.reason)
         else:  # pragma: no cover - exhaustive over models.Decision
             log.warning("linear: unknown decision %s", type(d).__name__)
+
+    def _link_pr(self, d: LinkPR) -> None:
+        """RET-308 §3.2: put the PR on the ticket's newest delegation session (spawned,
+        bounded, never raises) and, only if that session is already a superpowers session,
+        rebuild its plan. The webhook never marks a session. No delegation session: no-op."""
+        store = self._store
+        if store is None:
+            return
+        try:
+            newest = store.newest_delegation_session(d.issue_id)
+            if newest is None:
+                return
+            sid = newest.agent_session_id
+            if self._client is not None:
+                self._spawn(add_pr_link(self._client, sid, d.url))
+            if store.is_superpowers(sid):
+                self.plans.request(sid, d.issue_id)
+        except Exception as exc:  # noqa: BLE001 - a presentation write never fails an event
+            log.warning("linear: PR link for issue %s failed: %s", d.issue_id,
+                        type(exc).__name__)
 
     def _session_controls(self, agent_session_id: str) -> list:
         store = self._store

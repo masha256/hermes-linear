@@ -37,6 +37,7 @@ from .models import (
     Fatal,
     Ignore,
     Interrupt,
+    LinkPR,
     Refuse,
     Reply,
     ResolveControl,
@@ -44,7 +45,7 @@ from .models import (
     SetTitle,
     StartTurn,
 )
-from .presentation import session_title
+from .presentation import GITHUB_PR_RE, session_title
 from .store import SessionRow, Store, Ticket
 
 ACK_TEXT = "On it"
@@ -608,10 +609,15 @@ async def _attachment(event: dict, ctx: RouterContext) -> list[Decision]:
     if not await _context_allowed(event, ctx):
         return [Ignore("denied actor")]
     link = " ".join(x for x in (data.get("title"), data.get("url")) if x)
-    return [AddContext((ContextItem(
+    out: list[Decision] = [AddContext((ContextItem(
         issue_id=issue_id, kind="attachment", field="link", old=None, new=link,
         actor=_actor_name(event), at=_at(event),
     ),))]
+    url = data.get("url")
+    if (event.get("action") == "create" and isinstance(url, str) and issue_id
+            and GITHUB_PR_RE.match(url)):
+        out.append(LinkPR(issue_id, url))  # RET-308 §3.2: the PR goes on the session too
+    return out
 
 
 # --------------------------------------------------------------- Project

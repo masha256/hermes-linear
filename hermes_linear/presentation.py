@@ -1,8 +1,10 @@
-"""Workbench session presentation (RET-308): the session title and the superpowers plan.
+"""Workbench session presentation (RET-308): the session title, the superpowers plan and
+the PR link.
 
 The builders here are pure: no I/O and no logging. ``build_plan`` takes the dict that
 ``LinearClient.presentation_snapshot`` returns and the app's Linear user id.
 ``PlanRebuilder`` queues the read-build-write of a superpowers session's plan.
+``add_pr_link`` puts a PR on an agent session (spec §3).
 """
 
 from __future__ import annotations
@@ -10,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from typing import Any
 
+from .constants import ACK_TIMEOUT_S
 from .sync import MANAGED_TITLE_RE, SYNC_TITLE_PREFIXES
 
 log = logging.getLogger(__name__)
@@ -20,6 +24,16 @@ CONTENT_MAX = 10_000
 #: Task entries shown before the ``… N more tasks`` entry; with Design, Spec, Plan, the
 #: overflow entry and Pull request the plan stays within Linear's 100 entries.
 TASK_ENTRIES_MAX = 95
+
+#: A GitHub pull request URL (RET-120 spec §1.5): ``linear_attach`` links it with
+#: ``attachmentLinkGitHubPR``, and it is the session's PR link (RET-308 §3). Lives here,
+#: not in ``tools_attach``, so the router can use it without importing the tool modules
+#: (``agent_tools`` imports ``adapter``, which imports the router).
+GITHUB_PR_RE = re.compile(r"^https://github\.com/[^/]+/[^/]+/pull/\d+(?:[/?#].*)?$")
+#: The label of a PR on the agent session (``addedExternalUrls``).
+PR_LINK_LABEL = "Pull request"
+#: Bound on one PR link write: inside a tool call's budget and Linear's webhook window.
+PR_LINK_TIMEOUT_S = ACK_TIMEOUT_S
 
 _WS_RE = re.compile(r"\s+")
 _TASK_N_RE = re.compile(r"^T(\d+) ·")
@@ -148,5 +162,19 @@ class PlanRebuilder:
         return True
 
 
-__all__ = ["CONTENT_MAX", "PLAN_READ_TIMEOUT_S", "REBUILD_TOOLS", "SKILL_NAME_SUFFIX",
-           "TASK_ENTRIES_MAX", "TITLE_MAX", "PlanRebuilder", "build_plan", "session_title"]
+async def add_pr_link(client: Any, sid: str, url: str) -> None:
+    """Add ``{label: "Pull request", url}`` to agent session ``sid`` (spec §3). Linear
+    de-duplicates a re-added URL. Bounded by ``PR_LINK_TIMEOUT_S``; never raises: a failure
+    logs one WARNING with the session id and error type only."""
+    try:
+        await asyncio.wait_for(
+            client.update_session(sid, added_external_urls=[{"label": PR_LINK_LABEL,
+                                                             "url": url}]),
+            PR_LINK_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 - a presentation write never fails a caller
+        log.warning("linear: PR link on session %s failed: %s", sid, type(exc).__name__)
+
+
+__all__ = ["CONTENT_MAX", "GITHUB_PR_RE", "PLAN_READ_TIMEOUT_S", "PR_LINK_LABEL",
+           "PR_LINK_TIMEOUT_S", "REBUILD_TOOLS", "SKILL_NAME_SUFFIX", "TASK_ENTRIES_MAX",
+           "TITLE_MAX", "PlanRebuilder", "add_pr_link", "build_plan", "session_title"]

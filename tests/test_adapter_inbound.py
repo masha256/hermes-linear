@@ -79,9 +79,12 @@ class FakeClient:
         self.fail_update = False  # update_session raises (RET-308 session title)
         self.update_delay = 0.0  # update_session hangs this long (RET-308 title bound)
         self.updates_done: list[tuple] = []  # update_session calls that completed
+        self.links: list[tuple] = []  # update_session(added_external_urls=...) (RET-308 §3)
 
     async def update_session(self, sid, *, plan=None, external_urls=None,
                              added_external_urls=None, summary=None):
+        if added_external_urls is not None:
+            self.links.append((sid, added_external_urls))
         self.calls.append(("update_session", sid, summary))
         self.order.append(("update_session", sid, summary))
         if self.fail_update:
@@ -1168,3 +1171,84 @@ async def test_declined_task_ticket_timer_path_not_titled(task_env):
     await asyncio.sleep(0.2)
     await a.wait_idle()
     assert responses(client) == [("sess-issue", TASK_TEXT)] and title_writes(client) == []
+
+
+# ------------------------------------- PR attachment webhook (RET-308 §3.2)
+
+
+PR_URL = "https://github.com/x/y/pull/12"
+PR_LINK = [{"label": "Pull request", "url": PR_URL}]
+
+
+def pr_attachment(issue=D_ISSUE, url=PR_URL):
+    return {
+        "type": "Attachment", "action": "create", "createdAt": "2026-11-21T21:00:00Z",
+        "webhookId": "wh-att", "actor": {"id": HUMAN, "name": "Test User", "type": "user"},
+        "data": {"id": "A1", "issueId": issue, "title": "PR #12", "url": url,
+                 "updatedAt": "t"},
+    }
+
+
+@pytest.fixture
+def plan_requests(env, monkeypatch):
+    a = env[0]
+    seen: list[tuple] = []
+    monkeypatch.setattr(a.plans, "request", lambda sid, issue: seen.append((sid, issue)))
+    return seen
+
+
+async def test_pr_attachment_links_newest_delegation_session(env, plan_requests):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.record_session("sess-d-new", D_ISSUE, None, "delegation")  # re-delegated since
+    await deliver(a, pr_attachment())
+    assert client.links == [("sess-d-new", PR_LINK)]
+    assert plan_requests == []  # not a superpowers session
+    assert store.is_superpowers("sess-d-new") is False  # the webhook never marks
+    assert any(i.kind == "attachment" for i in store.pending_context(D_ISSUE))  # AddContext too
+
+
+async def test_pr_attachment_rebuilds_superpowers_session(env, plan_requests):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.mark_superpowers(D_SID, D_ISSUE)
+    await deliver(a, pr_attachment())
+    assert client.links == [(D_SID, PR_LINK)]
+    assert plan_requests == [(D_SID, D_ISSUE)]
+
+
+async def test_link_pr_without_delegation_session_is_noop(env, plan_requests):
+    from hermes_linear.models import LinkPR
+
+    a, client, gw, store, order = env
+    await a._execute(LinkPR("I-none", PR_URL), {})  # never raises
+    await a.wait_idle()
+    assert client.links == [] and plan_requests == []
+
+
+async def test_pr_attachment_link_failure_logged(env, plan_requests, caplog):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.mark_superpowers(D_SID, D_ISSUE)
+    client.fail_update = True
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, pr_attachment())
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "PR link" in r.getMessage()]
+    assert len(warns) == 1 and D_SID in warns[0] and "RuntimeError" in warns[0]
+    assert "secret detail" not in caplog.text
+    assert plan_requests == [(D_SID, D_ISSUE)]  # the rebuild doesn't depend on the link
+
+
+async def test_pr_attachment_link_bounded(env, plan_requests, monkeypatch, caplog):
+    from hermes_linear import presentation
+
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    monkeypatch.setattr(presentation, "PR_LINK_TIMEOUT_S", 0.05)
+    client.update_delay = 5.0
+    start = time.monotonic()
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, pr_attachment())
+    assert time.monotonic() - start < 2.0
+    assert "PR link" in caplog.text and "TimeoutError" in caplog.text

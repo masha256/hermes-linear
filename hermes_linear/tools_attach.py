@@ -7,6 +7,7 @@ itself at its end (Ruling R3).
 
 from __future__ import annotations
 
+import logging
 import mimetypes
 import os
 import re
@@ -16,10 +17,17 @@ from urllib.parse import urlsplit
 
 from gateway.session_context import get_session_env
 
-from . import agent_tools
+from . import agent_tools, presentation
 from .agent_tools import _Refusal
 from .constants import PLAN_SYNC_TIMEOUT_S
 from .linear_client import LinearError, UploadError
+from .outbound import Target
+# A GitHub PR URL (spec §1.5), linked with ``attachmentLinkGitHubPR``. Defined in
+# ``presentation`` so the router shares it (RET-308 §3.2); ``tools_attach.GITHUB_PR_RE``
+# stays the public name.
+from .presentation import GITHUB_PR_RE, PR_LINK_LABEL
+
+log = logging.getLogger(__name__)
 
 #: Largest file ``linear_attach`` uploads. Linear's ``fileUpload`` accepted every size
 #: probed up to 1 GB (2026-11-24; spec §4.2), so the cap is the plugin's own: a 50 MB PUT
@@ -73,8 +81,6 @@ def load_attach_file(path: str, session_key: str | None) -> AttachFile:
 
 # -- linear_attach (RET-134; spec §1.3, §2.4)
 
-#: A GitHub pull request URL (spec §1.5): linked with ``attachmentLinkGitHubPR``.
-GITHUB_PR_RE = re.compile(r"^https://github\.com/[^/]+/[^/]+/pull/\d+(?:[/?#].*)?$")
 #: Linear's re-link refusals (spec §4 item 4; Ruling R4), matched case-insensitively.
 _ALREADY_LINKED_RE = re.compile(r"already been linked|already exists", re.IGNORECASE)
 _MD_SPECIAL_RE = re.compile(r"([\\\[\]()])")
@@ -156,10 +162,36 @@ async def _attach(ctx: agent_tools.ToolContext, a: dict) -> dict:
     except LinearError as exc:
         text = f"{exc.detail or ''}\n{exc}"
         if exc.code == "INPUT_ERROR" and _ALREADY_LINKED_RE.search(text):
+            await _session_pr_link(ctx, url)  # the session may lack it (RET-308 §3.1)
             return {"ok": False, "error": "ALREADY_LINKED", "message": _message(exc)}
         return {"ok": False, "error": exc.code or "LINEAR_ERROR", "message": _message(exc)}
+    await _session_pr_link(ctx, url)
     return {"ok": True, "attachment_id": att.get("id"), "issue": issue.get("identifier"),
             "url": att.get("url") or url}
+
+
+async def _session_pr_link(ctx: agent_tools.ToolContext, url: str) -> None:
+    """RET-308 §3.1: a PR attached inside a Linear session also goes on the turn's own agent
+    session, which is then marked a superpowers session and its plan rebuilt (Ruling R6,
+    the same as a sync tool). Runs in the tool body, which ``_tool`` runs on the adapter
+    loop (``run_on_adapter``), so ``Outbound`` is called directly (Ruling R1). Never raises
+    and never changes the attach result."""
+    if not GITHUB_PR_RE.match(url) or not ctx.is_linear:
+        return
+    try:
+        turns = getattr(ctx.adapter, "turns", None)
+        found = turns.turn_for_session_key(ctx.session_key) if turns is not None else None
+    except Exception as exc:  # noqa: BLE001 - the attach itself succeeded
+        log.warning("linear: PR link turn lookup failed: %s", type(exc).__name__)
+        return
+    if found is None:
+        return  # a subagent, another session: no turn of this key to link
+    key, turn = found
+    sid = turn.decision.agent_session_id
+    await presentation.add_pr_link(ctx.client, sid, url)
+    outbound = getattr(ctx.adapter, "outbound", None)
+    if outbound is not None:
+        outbound.mark_and_rebuild(Target(sid, turn.mid, key, "tool"))
 
 
 linear_attach = agent_tools._tool(_parse_attach, _attach, gated="linear_attach",
@@ -176,7 +208,7 @@ def _parse_session_link(args: dict) -> dict:
     if args.get("label") is not None:
         label = agent_tools._req_str(args, "label")  # blank → BAD_ARGS
     if label is None:
-        label = "Pull request" if GITHUB_PR_RE.match(url) else urlsplit(url).hostname or url
+        label = PR_LINK_LABEL if GITHUB_PR_RE.match(url) else urlsplit(url).hostname or url
     return {"url": url, "label": label}
 
 

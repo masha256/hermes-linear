@@ -812,15 +812,28 @@ class Outbound:
                     return
             elif not (name in REBUILD_TOOLS and _result_true(ev.get("result"), "ok")):
                 return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("linear: superpowers plan trigger for session %s failed: %s", t.sid,
+                        type(exc).__name__)
+            return
+        self.mark_and_rebuild(t)
+
+    def mark_and_rebuild(self, t: Target) -> None:
+        """Mark ``t.sid`` as a superpowers session, then ``rebuild_plan(t)``: what a sync
+        tool and a PR attach (RET-308 §3.1, Ruling R6) do to the turn's session.
+        Synchronous, on the loop. Never raises: any error is one WARNING with the sid and
+        exception type. No stored session row: nothing is marked or rebuilt."""
+        try:
             store = self.a._store
             session = store.session(t.sid) if store is not None else None
             if store is None or session is None:
                 return
             store.mark_superpowers(t.sid, session.issue_id)
-            self.rebuild_plan(t)
         except Exception as exc:  # noqa: BLE001
             log.warning("linear: superpowers plan trigger for session %s failed: %s", t.sid,
                         type(exc).__name__)
+            return
+        self.rebuild_plan(t)
 
     def rebuild_plan(self, t: Target) -> None:
         """Queue a plan rebuild for ``t.sid``, and for the ticket's newest delegation session
