@@ -39,11 +39,24 @@ _APPROVAL_CHOICES = ("once", "session", "deny")
 DECLINE_TTL_S = 600.0
 
 
-async def write_session_title(client: Any, sid: str, text: str) -> None:
+async def write_session_title(client: Any, sid: str, text: str,
+                              ack: Optional[asyncio.Future] = None) -> None:
     """Set the session's Workbench title (RET-308 §2). Spawned, never awaited by a turn;
-    never raises: a failure logs one WARNING with the session id and error type only."""
+    never raises: a failure logs one WARNING with the session id and error type only.
+
+    Waits for the turn's ``ack`` first (shielded, bounded by ``ACK_TIMEOUT_S``; a slow or
+    failed ack is ignored), then writes, itself bounded by ``ACK_TIMEOUT_S``. Not routed
+    through the ack writer: a failed title must not flip ``ack_degraded``."""
+    if ack is not None:
+        try:
+            await asyncio.wait_for(asyncio.shield(ack), ACK_TIMEOUT_S)
+        except asyncio.CancelledError:
+            if not ack.cancelled():
+                raise  # this task was cancelled (disconnect), not the ack
+        except Exception:  # noqa: BLE001 - includes TimeoutError: write the title anyway
+            pass
     try:
-        await client.update_session(sid, summary=text)
+        await asyncio.wait_for(client.update_session(sid, summary=text), ACK_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - a title must never fail anything
         log.warning("linear: session title on %s failed: %s", sid, type(exc).__name__)
 
@@ -148,7 +161,7 @@ class SessionOpener:
         client: Callable[[], Any],
         settings: Callable[[], Optional[Settings]],
         post_ack: Callable[..., Awaitable[Any]],
-        enqueue: Callable[..., Awaitable[None]],
+        enqueue: Callable[..., Awaitable[Any]],
         submit: Callable[[Callable[[], Awaitable[None]]], bool],
         wait_override: Callable[[], Optional[float]],
         spawn: Callable[[Any], Any] | None = None,
@@ -157,7 +170,7 @@ class SessionOpener:
         self._client = client
         self._settings = settings
         self._post_ack = post_ack
-        self._enqueue = enqueue  # (StartTurn, *, human) -> enqueue on the turn engine
+        self._enqueue = enqueue  # (StartTurn, *, human) -> enqueue; returns the ack task
         self._submit = submit  # run a coroutine factory on the event worker; False if stopped
         self._wait_override = wait_override
         self._spawn = spawn  # fire-and-forget label writes (never block the event worker)
@@ -245,7 +258,7 @@ class SessionOpener:
             return
         ident = ticket.identifier or issue_id
         author = actor_name or DEFAULT_AUTHOR
-        await self._enqueue(StartTurn(
+        ack = await self._enqueue(StartTurn(
             agent_session_id=sid, activity_id=f"delegated-{uuid.uuid4().hex[:12]}",
             issue_id=issue_id, chat_id=ticket_chat_id(issue_id, max(ticket.generation, 1)),
             thread_id=None, user_id=actor_id, user_name=author,
@@ -253,10 +266,10 @@ class SessionOpener:
             first_turn=True, ack=ACK_TEXT,
         ), human=True)
         # RET-308 §2: title only a session we just created (a reused one keeps its title);
-        # spawned after the enqueue, so it follows the ack and never delays the turn.
+        # spawned and waits (bounded) for the turn's ack; the turn never waits for it.
         text = session_title(ticket.identifier, title) if created and ticket.identifier else None
         if text is not None and self._spawn is not None:
-            self._spawn(write_session_title(client, sid, text))
+            self._spawn(write_session_title(client, sid, text, ack))
 
     # ------------------------------------------------------------ controls (§8.4)
 

@@ -77,6 +77,8 @@ class FakeClient:
         self.snapshot_delay = 0.0
         self.issues: dict[str, dict] = {}  # issue_get by id (task sub-ticket guard)
         self.fail_update = False  # update_session raises (RET-308 session title)
+        self.update_delay = 0.0  # update_session hangs this long (RET-308 title bound)
+        self.updates_done: list[tuple] = []  # update_session calls that completed
 
     async def update_session(self, sid, *, plan=None, external_urls=None,
                              added_external_urls=None, summary=None):
@@ -84,6 +86,9 @@ class FakeClient:
         self.order.append(("update_session", sid, summary))
         if self.fail_update:
             raise RuntimeError("secret detail")
+        if self.update_delay:
+            await asyncio.sleep(self.update_delay)
+        self.updates_done.append((sid, summary))
 
     async def issue_get(self, issue_id):
         self.calls.append(("issue_get", issue_id))
@@ -1066,6 +1071,30 @@ async def test_set_title_written_after_ack(env):
     assert len(gw.events) == 1
 
 
+async def test_set_title_waits_for_delayed_ack(env):
+    a, client, gw, store, order = env
+    client.activity_delay[D_SID] = 0.2  # the turn's "On it" ack is slow
+    await deliver(a, DELEGATION)
+    ack = order.index(("activity", "thought", "On it"))
+    assert order.index(("update_session", D_SID, D_TITLE)) > ack
+    assert title_writes(client) == [(D_SID, D_TITLE)] and len(gw.events) == 1
+
+
+async def test_set_title_write_bounded(env, monkeypatch, caplog):
+    a, client, gw, store, order = env
+    monkeypatch.setattr(sessions_open_mod, "ACK_TIMEOUT_S", 0.05)
+    client.update_delay = 5.0  # the title write hangs
+    start = time.monotonic()
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, DELEGATION)
+    assert time.monotonic() - start < 2.0  # cancelled at the bound, not after 5 s
+    assert title_writes(client) == [(D_SID, D_TITLE)] and client.updates_done == []
+    assert len(gw.events) == 1  # the turn never waited for the title
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "title" in r.getMessage()]
+    assert len(warns) == 1 and D_SID in warns[0] and "TimeoutError" in warns[0]
+
+
 async def test_set_title_failure_logged_turn_runs(env, caplog):
     a, client, gw, store, order = env
     client.fail_update = True
@@ -1095,6 +1124,18 @@ async def test_delegation_wait_new_session_titled_once(env):
     ack = order.index(("activity", "thought", "On it"))
     assert order.index(("update_session", "sess-issue", title)) > ack
     assert len(gw.events) == 1
+
+
+async def test_delegation_wait_title_waits_for_delayed_ack(env):
+    a, client, gw, store, order = env
+    client.activity_delay["sess-issue"] = 0.2  # the opened session's ack is slow
+    await deliver(a, issue_delegated_event())
+    await asyncio.sleep(0.1)
+    await a.wait_idle()
+    title = "RET-61 · Test ticket for neo"
+    ack = order.index(("activity", "thought", "On it"))
+    assert order.index(("update_session", "sess-issue", title)) > ack
+    assert title_writes(client) == [("sess-issue", title)] and len(gw.events) == 1
 
 
 async def test_delegation_wait_reused_session_not_titled(env):

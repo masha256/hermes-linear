@@ -187,7 +187,16 @@ class TurnEngine:
 
     # ------------------------------------------------------------ queue
 
-    def enqueue(self, d: StartTurn, *, human: bool = False) -> None:
+    def ack_for(self, sid: str) -> Optional[asyncio.Task]:
+        """The ack task of the latest turn (in flight or queued) for agent session ``sid``."""
+        found = None
+        for turn in [*self.inflight.values(), *(t for q in self.queues.values() for t in q)]:
+            if turn.decision.agent_session_id == sid:
+                found = turn.ack
+        return found
+
+    def enqueue(self, d: StartTurn, *, human: bool = False) -> asyncio.Task:
+        """Queue ``d``; returns its spawned ack task (RET-308: the title write waits on it)."""
         key: Key = (d.chat_id, d.thread_id)
         text = QUEUED_ACK if self.busy(key) else d.ack
         # §8.1: the ack goes out before the hand-off. Spawned so a slow Linear never stalls
@@ -197,6 +206,7 @@ class TurnEngine:
         mid = make_message_id(d.agent_session_id, d.activity_id)
         self.queues.setdefault(key, deque()).append(Turn(d, mid, human, ack=ack))
         self._release_next(key)
+        return ack
 
     def _release_next(self, key: Key) -> None:
         """Start the next queued turn for ``key`` if none is in flight (synchronous)."""

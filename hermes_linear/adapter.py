@@ -524,9 +524,10 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self.opener.drop_pending(store.controls_for_issue(d.issue_id))
         elif isinstance(d, ResolveControl):
             await self.opener.resolve_control(d)
-        elif isinstance(d, SetTitle):  # RET-308 §2: fire-and-forget, after the turn's ack
+        elif isinstance(d, SetTitle):  # RET-308 §2: spawned; waits (bounded) for the turn's ack
             if self._client is not None:
-                self._spawn(write_session_title(self._client, d.agent_session_id, d.text))
+                ack = self.turns.ack_for(d.agent_session_id)  # the preceding StartTurn's
+                self._spawn(write_session_title(self._client, d.agent_session_id, d.text, ack))
         elif isinstance(d, Interrupt):
             # Drop pending questions first: the stop's own response must not re-post them.
             self.opener.drop_pending(self._session_controls(d.agent_session_id))
@@ -556,9 +557,9 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     # ------------------------------------------------------------ turn engine glue
 
-    async def _enqueue_turn(self, d: StartTurn, *, human: bool = False) -> None:
+    async def _enqueue_turn(self, d: StartTurn, *, human: bool = False) -> asyncio.Task:
         self.opener.cancel_delegation_timer(d.issue_id)
-        self.turns.enqueue(d, human=human)
+        return self.turns.enqueue(d, human=human)
 
     async def _post_ack(self, sid: str, content: dict, **kw) -> bool:
         return bool(self._ack_writer) and await self._ack_writer.post(sid, content, **kw)
