@@ -70,6 +70,15 @@ QUERY_ISSUE_SNAPSHOT = """query IssueSnapshot($id: String!) {
   }
 }"""
 
+# Session presentation (RET-308): what the superpowers session plan is built from.
+QUERY_PRESENTATION = """query PresentationSnapshot($id: String!) {
+  issue(id: $id) {
+    documents { nodes { title creator { id } } }
+    children(first: 250) { nodes { title state { type } labels { nodes { name } } } }
+    attachments { nodes { url } }
+  }
+}"""
+
 QUERY_TEAM_STARTED = """query TeamStartedStates($teamId: String!) {
   team(id: $teamId) {
     states(filter: { type: { eq: "started" } }) { nodes { id name position } }
@@ -624,9 +633,11 @@ class LinearClient:
         plan: list[dict] | None = None,
         external_urls: list[dict] | None = None,
         added_external_urls: list[dict] | None = None,
+        summary: str | None = None,
     ) -> None:
         """``external_urls`` replaces the whole link list; ``added_external_urls`` appends
-        (SDL ``AgentSessionUpdateInput``: the two cannot be combined)."""
+        (SDL ``AgentSessionUpdateInput``: the two cannot be combined). ``summary`` is the
+        session's title in the Workbench; sent only when not None."""
         if external_urls is not None and added_external_urls is not None:
             raise ValueError("external_urls and added_external_urls cannot be combined")
         inp: dict[str, Any] = {}
@@ -636,6 +647,8 @@ class LinearClient:
             inp["externalUrls"] = external_urls
         if added_external_urls is not None:
             inp["addedExternalUrls"] = added_external_urls
+        if summary is not None:
+            inp["summary"] = summary
         if not inp:
             return
         data = await self.gql(MUTATION_SESSION_UPDATE, {"id": agent_session_id, "input": inp})
@@ -655,6 +668,27 @@ class LinearClient:
             "project": {"name": project.get("name"), "id": project.get("id")} if project else None,
             "team": {"id": (i.get("team") or {}).get("id")},
             "description": i.get("description") or "",
+        }
+
+    async def presentation_snapshot(self, issue_id: str) -> dict:
+        """The ticket's documents, children and attachment URLs, flattened for
+        ``presentation.build_plan`` (RET-308 §1.3)."""
+        data = await self.gql(QUERY_PRESENTATION, {"id": issue_id})
+        i = data.get("issue")
+        if not isinstance(i, dict):  # never build a "fresh ticket" plan from a failed read
+            raise LinearError("presentation snapshot: no issue", code="NOT_FOUND")
+        return {
+            "documents": [
+                {"title": d.get("title") or "", "creator_id": (d.get("creator") or {}).get("id")}
+                for d in self._nodes(i.get("documents"))
+            ],
+            "children": [
+                {"title": c.get("title") or "",
+                 "state_type": (c.get("state") or {}).get("type"),
+                 "labels": [n.get("name") for n in self._nodes(c.get("labels")) if n.get("name")]}
+                for c in self._nodes(i.get("children"))
+            ],
+            "attachments": [a["url"] for a in self._nodes(i.get("attachments")) if a.get("url")],
         }
 
     async def move_to_first_started(self, issue_id: str, team_id: str) -> bool:
