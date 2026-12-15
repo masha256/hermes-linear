@@ -10,6 +10,7 @@ still post. The ``clarify`` tool never posts actions at all: the elicitation is 
 from __future__ import annotations
 
 import dataclasses
+import logging
 
 import pytest
 
@@ -104,6 +105,23 @@ async def test_pending_clarify_suppresses_everything_until_resolved(env, session
     hooks.on_post_tool_call("terminal", {"command": "ls"}, "y", "t", tool_call_id="c2")
     await settle(a)
     assert acts(client, "action")[-1][1]["result"] == "y"
+
+
+async def test_commentary_held_while_select_pending(env, session_env, caplog):
+    """RET-308 T6: commentary is a continue response; posted while a select is pending it
+    would supersede the elicitation and hide the select, so it is held back like a thought."""
+    a, client, gw, store, order = env
+    mid = await _delegated(a, gw, session_env)
+    await a.send_clarify(D_CHAT, "Which?", ["a", "b"], "clar-1", "sk", metadata=META)
+    n = len(client.activities)
+    with caplog.at_level(logging.DEBUG, logger="hermes_linear.outbound"):
+        r = await a.send(D_CHAT, "Waiting on your pick.", metadata={
+            **META, "reply_to_message_id": mid, "_interim_send": True})
+    await settle(a)
+    assert r.success
+    assert len(client.activities) == n, kinds(client, n)
+    assert client.activities[-1][1]["type"] == "elicitation"
+    assert "response for session" in caplog.text and "elicitation pending" in caplog.text
 
 
 async def test_pending_control_allows_error_response_and_expiry(env, session_env):

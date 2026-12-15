@@ -241,21 +241,28 @@ class Outbound:
 
     # Synchronous: the write is queued (in order) when called; await the future for the result.
 
-    def _post(self, sid: str, content: dict, **kw) -> asyncio.Future:
+    def _post(self, sid: str, content: dict, *, commentary: bool = False, **kw) -> asyncio.Future:
+        """Queue an activity. ``commentary``: agent commentary, a ``response`` with
+        ``signal="continue"`` (RET-308 §4) that is held back like a thought."""
         writer = self.a._activity_writer
         if writer is None:
             return _done(False)
-        if self._suppressed(sid, content):
+        if self._suppressed(sid, content, commentary=commentary):
             log.debug("linear: %s for session %s dropped (elicitation pending)",
                       content.get("type"), sid)
             return _done(True)
+        if commentary:
+            kw["signal"] = "continue"
         self.typing_at.put(sid, self.clock())
         return self.writes.submit(sid, lambda: writer.post(sid, content, **kw))
 
-    def _suppressed(self, sid: str, content: dict) -> bool:
-        """True while an elicitation of ``sid`` is pending: a thought or action posted now
-        would supersede it and hide Linear's select input (on the loop: store access)."""
-        return content.get("type") in ("thought", "action") and bool(self._live_controls(sid))
+    def _suppressed(self, sid: str, content: dict, *, commentary: bool = False) -> bool:
+        """True while an elicitation of ``sid`` is pending: a thought, action or commentary
+        posted now would supersede it and hide Linear's select input (on the loop: store
+        access). The turn's real response and errors still post."""
+        held = content.get("type") in ("thought", "action") or (
+            commentary and content.get("type") == "response")
+        return held and bool(self._live_controls(sid))
 
     def _live_controls(self, sid: str) -> dict[str, str]:
         """The controls elicited for ``sid`` that are still pending (row present in either
@@ -347,15 +354,20 @@ class Outbound:
                         chat_id, md.get("thread_id"))
             return SendResult(success=False, error=NO_SESSION)
         kind = self._classify(target, reply_to, md)
+        if kind == "thought" and target.via == "reply_to_message_id" and md.get("_interim_send"):
+            # RET-308 §4: only agent commentary carries reply_to_message_id; gateway status
+            # notices (heartbeat, stuck warning, approval text) never do (verified, spec §9).
+            # A streamed preview (expect_edits, unsupported) stays a thought.
+            kind = "commentary"
         body = str(content or "")
         if not body.strip():
             return SendResult(success=True, message_id=f"{target.sid}:empty")
-        if (kind == "thought" and target.mid in self.responded
+        if (kind in ("thought", "commentary") and target.mid in self.responded
                 and not self._other_turn_busy(target.sid, target.mid)):
             # I1: a status/interim thought after the response would flip the Linear session
             # back to active, even while the answered turn itself is still finishing.
-            log.debug("linear: thought for answered turn %s dropped (no other turn of "
-                      "session %s in flight)", target.mid, target.sid)
+            log.debug("linear: %s for answered turn %s dropped (no other turn of "
+                      "session %s in flight)", kind, target.mid, target.sid)
             return SendResult(success=True, message_id=f"{target.sid}:dropped:{target.mid}")
         if kind in ("response", "more"):
             first = kind == "response"
@@ -367,11 +379,12 @@ class Outbound:
             self._repost_pending(target.sid)
             ok = await fut
             kind = "response"
+        elif kind == "commentary":
+            # Kept as the turn-end fallback (I3); never recorded in ``responded``, so the
+            # turn's final is still its first real response.
+            self.last_thought.put(target.mid, body)
+            ok = await self._post(target.sid, renderer.response(body), commentary=True)
         else:
-            if kind == "thought" and target.via == "reply_to_message_id":
-                # Only commentary carries reply_to_message_id; gateway status notices
-                # (heartbeat, stuck warning) never become the turn-end fallback (I3).
-                self.last_thought.put(target.mid, body)
             builder = renderer.error if kind == "error" else renderer.thought
             ok = await self._post(target.sid, builder(body))
         if not ok:

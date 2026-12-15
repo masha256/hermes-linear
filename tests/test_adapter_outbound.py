@@ -240,7 +240,9 @@ async def test_send_resolves_reply_to_message_id(env):
     mid = gw.events[0].message_id
     await a.send(D_CHAT, "commentary", metadata={
         "thread_id": None, "reply_to_message_id": mid, "_interim_send": True})
-    assert bodies(client, "thought")[-1] == (D_SID, "commentary")
+    # RET-308 T6: commentary is a continue response.
+    assert client.activities[-1][:2] == (D_SID, {"type": "response", "body": "commentary"})
+    assert client.activities[-1][3] == "continue"
 
 
 async def test_send_resolves_latest_turn_for_chat_and_thread(env):
@@ -392,7 +394,9 @@ async def test_promotes_last_thought_when_no_response(env):
     await a.send(D_CHAT, "the answer", metadata={"reply_to_message_id": mid,
                                                 "_interim_send": True})
     await complete(a, gw.events[0])
-    assert bodies(client, "response") == [(D_SID, "the answer")]
+    # RET-308 T6: the commentary posted as a continue response, then the plain fallback.
+    assert bodies(client, "response") == [(D_SID, "the answer"), (D_SID, "the answer")]
+    assert [sig for *_x, sig, _m in client.activities[-2:]] == ["continue", None]
 
 
 async def test_no_promotion_when_response_posted(env):
@@ -1072,10 +1076,12 @@ async def test_interim_after_response_dropped(env, caplog):
     assert [(s, c["type"], c.get("body")) for s, c, *_ in client.activities[n:]] == [
         (D_SID, "response", "late final")]
     assert "dropped" in caplog.text
-    # A new turn of the same agent session is in flight: thoughts are posted again.
+    # A new turn of the same agent session is in flight: commentary is posted again
+    # (RET-308 T6: as a continue response).
     await deliver(a, prompted(D_SID, D_ISSUE, "more", "act-2"))
     await a.send(D_CHAT, "note", metadata={"reply_to_message_id": mid, "_interim_send": True})
-    assert bodies(client, "thought")[-1] == (D_SID, "note")
+    assert client.activities[-1][1:4] == ({"type": "response", "body": "note"}, False,
+                                          "continue")
 
 
 async def test_post_tool_after_stop_dropped(env, session_env, monkeypatch):
@@ -1193,13 +1199,18 @@ async def test_heartbeat_thought_never_promoted(env):
     await a.send(D_CHAT, "⏳ Still working... (10 min elapsed)",
                  metadata={"thread_id": None, "_interim_send": True})
     await complete(a, gw.events[0])  # SUCCESS; the final send was deduplicated
-    assert bodies(client, "response") == [(D_SID, "the answer")]  # commentary, not heartbeat
+
+    def plain():  # RET-308 T6: commentary itself is a continue response; count the others
+        return [(s, c["body"]) for s, c, _e, sig, _m in client.activities
+                if c["type"] == "response" and sig is None]
+
+    assert plain() == [(D_SID, "the answer")]  # commentary, not heartbeat
     # A turn whose only thought is a status notice gets no promoted response.
     await deliver(a, prompted(D_SID, D_ISSUE, "more", "act-2"))
     await a.send(D_CHAT, "⏳ Still working...", metadata={"thread_id": None,
                                                          "_interim_send": True})
     await complete(a, gw.events[-1])
-    assert bodies(client, "response") == [(D_SID, "the answer")]
+    assert plain() == [(D_SID, "the answer")]
     assert a.outbound.last_thought == {}
 
 
@@ -1303,10 +1314,14 @@ async def test_attachment_after_response_posted_as_response(env, tmp_path):
     assert md.get("notify") is True and "reply_to_message_id" not in md  # the real base shape
     assert [r.success for r in results] == [True, True, True]
     await complete(a, ev)
-    kinds = [c["type"] for _s, c, *_ in client.activities]
-    first = kinds.index("response")
-    assert kinds[first:] == ["response", "response", "response"]  # final, image, document
-    got = [b for _s, b in bodies(client, "response")]
+    # RET-308 T6: the commentary "looking" is a continue response before the final.
+    assert client.activities[-4][1] == {"type": "response", "body": "looking"}
+    assert client.activities[-4][3] == "continue"
+    kinds = [(c["type"], sig) for _s, c, _e, sig, _m in client.activities]
+    first = kinds.index(("response", None))
+    assert kinds[first:] == [("response", None)] * 3  # final, image, document
+    got = [c["body"] for _s, c, _e, sig, _m in client.activities
+           if c["type"] == "response" and sig is None]
     assert got[0] == "Here is the chart"
     assert got[1].startswith("![chart](https://x.example/chart.png)")
     assert got[2] == "Attached file: report.pdf (not uploaded to Linear)"
@@ -1455,6 +1470,86 @@ async def test_primary_multiplexed_profile_routes_tool_events(session_env):
                                                    "parameter": "ls", "result": "x"})]
     finally:
         await a.disconnect()
+
+
+# ------------------------------------------- RET-308 T6: commentary is a continue response
+# Hermes (verified at a428f5344f, spec §9): agent commentary reaches send() with
+# metadata reply_to_message_id (+ thread_id in mention threads) and _interim_send; gateway
+# status sends (heartbeat, stuck warning, approval text) carry thread metadata only.
+
+
+def last_act(client):
+    sid, content, eph, signal, _smeta = client.activities[-1]
+    return sid, content, eph, signal
+
+
+async def test_commentary_posts_continue_response(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    mid = gw.events[0].message_id
+    res = await a.send(D_CHAT, "Reading the tests first.", metadata={
+        "thread_id": None, "reply_to_message_id": mid, "_interim_send": True})
+    assert res.success
+    assert last_act(client) == (D_SID, {"type": "response", "body": "Reading the tests first."},
+                                False, "continue")
+    assert mid not in a.outbound.responded
+    await a.send(D_CHAT, "All done", reply_to=mid, metadata={"notify": True})
+    assert last_act(client) == (D_SID, {"type": "response", "body": "All done"}, False, None)
+    assert mid in a.outbound.responded
+    n = len(client.activities)
+    await complete(a, gw.events[0])
+    assert len(client.activities) == n  # the final was the turn's response: no fallback
+
+
+async def test_mention_commentary_posts_continue_response(env):
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    mid = gw.events[0].message_id
+    await a.send(M_ISSUE, "Checking.", metadata={"thread_id": M_SID, "reply_to_message_id": mid,
+                                                 "_interim_send": True})
+    assert last_act(client) == (M_SID, {"type": "response", "body": "Checking."}, False,
+                                "continue")
+    # The mention thread's status shape: thread_id only.
+    await a.send(M_ISSUE, "⏳ Still working...", metadata={"thread_id": M_SID,
+                                                          "_interim_send": True})
+    assert last_act(client)[1]["type"] == "thought" and last_act(client)[3] is None
+
+
+async def test_status_notice_stays_thought(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    for text in ("⏳ Still working... (10 min elapsed)", "⚠️ I seem to be stuck"):
+        await a.send(D_CHAT, text, metadata={"_interim_send": True})
+        assert last_act(client) == (D_SID, {"type": "thought", "body": text}, False, None)
+    assert bodies(client, "response") == []
+
+
+async def test_commentary_after_final_dropped(env, caplog):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    mid = gw.events[0].message_id
+    await a.send(D_CHAT, "All done", reply_to=mid, metadata={"notify": True})
+    n = len(client.activities)
+    with caplog.at_level(logging.DEBUG, logger="hermes_linear.outbound"):
+        res = await a.send(D_CHAT, "one more remark", metadata={
+            "thread_id": None, "reply_to_message_id": mid, "_interim_send": True})
+    await a.wait_idle()
+    assert res.success and len(client.activities) == n
+    assert "dropped" in caplog.text
+    await complete(a, gw.events[0])
+    assert last_act(client) == (D_SID, {"type": "response", "body": "All done"}, False, None)
+
+
+async def test_fallback_after_dedup_is_plain_response(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    mid = gw.events[0].message_id
+    await a.send(D_CHAT, "the answer", metadata={"thread_id": None, "reply_to_message_id": mid,
+                                                "_interim_send": True})
+    await complete(a, gw.events[0])  # SUCCESS; the final send was deduplicated
+    await settle(a)
+    assert [(c["type"], c["body"], signal) for _s, c, _e, signal, _m in client.activities[-2:]] == [
+        ("response", "the answer", "continue"), ("response", "the answer", None)]
 
 
 @pytest.mark.parametrize("net", ["safety", "stop_settle"])
