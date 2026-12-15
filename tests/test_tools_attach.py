@@ -661,9 +661,10 @@ def test_session_link_schema():
 
 # -- PR link on the session (RET-308 spec §3.1)
 #
-# A PR attached inside a Linear session also links the turn's agent session and marks it
-# as a superpowers session before its plan rebuild (Ruling R6). ``rebuild_plan`` is spied
-# on: it records the thread it ran on, which must be the adapter loop (Ruling R1).
+# A PR attached inside a Linear session also links the turn's agent session. It never
+# marks a session; ``rebuild_plan`` then rebuilds only sessions already marked (Ruling
+# R16, amending R6 for the attach). ``rebuild_plan`` is spied on: it records the thread
+# it ran on, which must be the adapter loop (Ruling R1).
 
 PR_LINK = [{"label": "Pull request", "url": PR}]
 
@@ -692,14 +693,14 @@ def _link_warnings(caplog):
             if r.levelno == logging.WARNING and "PR link" in r.getMessage()]
 
 
-def test_pr_attach_links_marks_and_rebuilds_on_loop(pin_ctx, ws, adapter, sessions,
-                                                    rebuilds, turn):
+def test_pr_attach_links_on_loop_without_marking(pin_ctx, ws, adapter, sessions,
+                                                 rebuilds, turn):
     out = linear_attach({"id": "RET-1", "url": PR})
     assert out == {"ok": True, "attachment_id": next(iter(ws.attachments)), "issue": "RET-1",
                    "url": PR}  # the attach result is unchanged
     assert sessions == [(turn, None, None, PR_LINK)]
     assert rebuilds == [(turn, "GATEWAY-LOOP")]  # called on the adapter loop (R1)
-    assert adapter._store.is_superpowers(turn) is True  # marked like the sync tools (R6)
+    assert adapter._store.is_superpowers(turn) is False  # an attach never marks (R16)
 
 
 def test_already_linked_still_links(pin_ctx, ws, adapter, sessions, rebuilds, turn):
@@ -714,7 +715,7 @@ def test_already_linked_still_links(pin_ctx, ws, adapter, sessions, rebuilds, tu
     assert out == {"ok": False, "error": "ALREADY_LINKED", "message": msg}
     assert sessions == [(turn, None, None, PR_LINK)]
     assert rebuilds == [(turn, "GATEWAY-LOOP")]
-    assert adapter._store.is_superpowers(turn) is True
+    assert adapter._store.is_superpowers(turn) is False
 
 
 def test_other_link_error_does_not_link(pin_ctx, ws, adapter, sessions, rebuilds, turn):
@@ -791,19 +792,62 @@ def test_no_link_outside_linear_session(pin_ctx, ws, adapter, sessions, rebuilds
     assert adapter._store.is_superpowers(turn) is False
 
 
-def test_pr_link_real_rebuild_path_marks(pin_ctx, ws, adapter, sessions, turn):
-    """Without the spy: the real ``Outbound`` mark + ``rebuild_plan`` run and never raise
-    into the tool (the fake adapter may lack a writer: the rebuild is then a no-op)."""
+TODO = json.dumps({"todos": [{"id": "1", "content": "Write tests", "status": "pending"}]})
+
+
+def _todo_call(adapter, sid):
+    """A later ``todo`` call in turn ``sid`` (mid ``m1``, key ``sk``), on the adapter loop;
+    returns the plans ``Outbound`` wrote."""
+    from hermes_linear.outbound import Target
+
+    written: list[tuple] = []
+    adapter.outbound._update_plan = lambda s, plan: written.append((s, plan))
+
+    async def call():
+        adapter.outbound.tool_event("finish", Target(sid, "m1", ("sk", None), "hook"),
+                                    {"tool_name": "todo", "args": {}, "result": TODO})
+
+    asyncio.run_coroutine_threadsafe(call(), adapter.event_loop).result(5)
+    return written
+
+
+def test_pr_attach_unmarked_session_neither_marks_nor_rebuilds(pin_ctx, ws, adapter, sessions,
+                                                               plan_requests, turn):
+    """Ruling R16: a PR attach on an ordinary ticket links the session and leaves its todo
+    plan alone (real ``Outbound``, no spy on ``rebuild_plan``)."""
     out = linear_attach({"id": "RET-1", "url": PR})
     assert out["ok"] is True and sessions == [(turn, None, None, PR_LINK)]
+    assert adapter._store.is_superpowers(turn) is False
+    assert plan_requests == []
+    assert _todo_call(adapter, turn) == [
+        (turn, [{"content": "Write tests", "status": "pending"}])]  # still the todo plan
+
+
+def test_pr_attach_marked_session_rebuilds(pin_ctx, ws, adapter, sessions, plan_requests,
+                                           turn):
+    adapter._store.mark_superpowers(turn, SELF)
+    out = linear_attach({"id": "RET-1", "url": PR})
+    assert out["ok"] is True and sessions == [(turn, None, None, PR_LINK)]
+    assert plan_requests == [(turn, SELF)]
     assert adapter._store.is_superpowers(turn) is True
+
+
+def test_pr_attach_unmarked_mention_rebuilds_marked_build(pin_ctx, ws, adapter, sessions,
+                                                          plan_requests, mention):
+    """Same ticket: the unmarked @mention turn isn't rebuilt, its marked build is."""
+    adapter._store.record_session(BUILD, SELF, None, "delegation")
+    adapter._store.mark_superpowers(BUILD, SELF)
+    assert linear_attach({"id": "RET-1", "url": PR})["ok"] is True
+    assert sessions == [(mention, None, None, PR_LINK), (BUILD, None, None, PR_LINK)]
+    assert plan_requests == [(BUILD, SELF)]
+    assert adapter._store.is_superpowers(mention) is False
 
 
 # -- PR link on the build's delegation session (Ruling R9)
 #
 # A PR attached from an @mention-thread turn also links the attached issue's newest
-# delegation session (the build), unmarked. The app's own attach webhook is an echo, so
-# this is the only path that links the build.
+# delegation session (the build); no session is marked (R16). The app's own attach
+# webhook is an echo, so this is the only path that links the build.
 
 BUILD = "sid-build"
 
@@ -831,8 +875,8 @@ def test_mention_turn_also_links_build_session(pin_ctx, ws, adapter, sessions, r
     assert sessions == [(mention, None, None, PR_LINK), (BUILD, None, None, PR_LINK)]
     assert rebuilds == [(mention, "GATEWAY-LOOP")]  # same ticket: rebuild_plan covers BUILD
     assert plan_requests == []  # no second rebuild
-    assert adapter._store.is_superpowers(mention) is True
-    assert adapter._store.is_superpowers(BUILD) is False  # never marked (R6 marks the turn)
+    assert adapter._store.is_superpowers(mention) is False  # an attach never marks (R16)
+    assert adapter._store.is_superpowers(BUILD) is False
 
 
 def test_turn_is_the_build_session_links_once(pin_ctx, ws, adapter, sessions, rebuilds,

@@ -859,6 +859,7 @@ async def test_rebuild_plan_never_raises(env, session_env, caplog):
     WARNING with the sid and exception type, never raised to the caller."""
     a, client, gw, store, order = env
     await _delegated(a, gw, session_env)
+    store.mark_superpowers(D_SID, D_ISSUE)  # rebuild_plan only rebuilds a marked session
     t = outbound_mod.Target(D_SID, "m1", (D_CHAT, None), "hook")
 
     class Boom(Exception):
@@ -881,6 +882,21 @@ async def test_rebuild_plan_never_raises(env, session_env, caplog):
         assert D_SID in warns[0] and "Boom" in warns[0] and "secret" not in warns[0]
     await settle(a)
     assert _plans(client) == []
+
+
+async def test_rebuild_plan_skips_unmarked_session(env, session_env):
+    """Ruling R16: ``rebuild_plan`` (what a PR attach calls) rebuilds only a marked
+    session; an ordinary session keeps its todo plan."""
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    a.outbound.rebuild_plan(outbound_mod.Target(D_SID, "m1", (D_CHAT, None), "tool"))
+    await settle(a)
+    assert client.pres_reads == [] and _plans(client) == []
+    assert store.is_superpowers(D_SID) is False
+    todo = json.dumps({"todos": [{"id": "1", "content": "Write tests", "status": "pending"}]})
+    hooks.on_post_tool_call("todo", {}, todo, "t", tool_call_id="c1")
+    await settle(a)
+    assert _plans(client) == [(D_SID, [{"content": "Write tests", "status": "pending"}])]
 
 
 async def test_todo_suppressed_for_superpowers_session(env, session_env):

@@ -40,7 +40,7 @@ wording is kept in parentheses there):
 | R2 | §6 | The re-post body also lists the full choices when values were shortened. |
 | R3 | §1.4 | The `Blocked` label is matched case-insensitively. |
 | R5 | §2 | The title write waits for the turn's ack (bounded) and is bounded itself; it never goes through the ack writer. |
-| R6 | §1.1, §1.2, §3.1 | A successful sync tool, task-state call or PR attach also marks the session. |
+| R6 | §1.1, §1.2, §3.1 | A successful sync tool or task-state call also marks the session (a PR attach did too, until R16). |
 | R7 | §1.2 | The plan snapshot read is bounded at 30 s; a queue reset clears the pending flag. |
 | R8 | §1.1 | A `skill_view` counts only when its result has `success: true`. |
 | R9 | §3.1 | An attach also links the attached issue's build session when that isn't the turn's session. |
@@ -49,6 +49,7 @@ wording is kept in parentheses there):
 | R13 | §5.1 | A new turn clears the dismissed flag. |
 | R14 | §5.1 | Another session action interrupts only with `dismissedAt` set (replaces "any other action"). |
 | R15 | §5.1 | Nothing is posted to a dismissed session until a new turn. |
+| R16 | §1.1, §1.2, §3.1 | A PR attach never marks a session; it rebuilds only sessions already marked (amends R6 for the attach). |
 
 ## Facts measured before the design (2026-12-14, on this session `2b23d741…`)
 
@@ -86,11 +87,14 @@ coroutine.
   `success: true`, because Hermes's `skill_view` reports a missing skill as
   `{"success": false}` with no error status (amended during implementation, ruling R8;
   was: "result not an error").
-- A successful `linear_sync_spec`, `linear_sync_plan` or `linear_task_state` call, and a
-  PR attach (§3.1), also mark the turn's session before its rebuild. These tools exist
-  only in that flow, so the derived plan and the todo suppression stay consistent
-  (amended during implementation, ruling R6; was: only the skill load marks). The PR
-  attachment webhook (§3.2) never marks a session.
+- A successful `linear_sync_spec`, `linear_sync_plan` or `linear_task_state` call also
+  marks the turn's session before its rebuild. These tools exist only in that flow, so
+  the derived plan and the todo suppression stay consistent (amended during
+  implementation, ruling R6; was: only the skill load marks).
+- A PR attach (§3.1) never marks a session: `linear_attach` is a general tool, and an
+  ordinary coding ticket keeps its todo plan (ruling R16, which amends R6 for the attach;
+  was: a PR attach also marks the turn's session). The PR attachment webhook (§3.2) never
+  marks a session either.
 - The new store table `superpowers_sessions(agent_session_id PRIMARY KEY, issue_id, at)`
   records it, so the mark survives restarts and reconnects.
 - For a superpowers session, `tool_event` skips the todo-tool plan write. All other
@@ -104,12 +108,14 @@ for the `linear_*` tools):
 - the skill load above;
 - `linear_sync_spec`, `linear_sync_plan` and `linear_task_state` (each also marks the
   session, §1.1, ruling R6);
-- `linear_attach` with a GitHub PR URL (§3.1; also marks the session, ruling R6);
+- `linear_attach` with a GitHub PR URL (§3.1), for sessions already marked only; it
+  never marks one (ruling R16; was: also marks the session, ruling R6);
 - a PR attachment webhook (§3.2), when the target session is a superpowers session.
 
 A rebuild targets the turn's agent session, plus the ticket's newest delegation session
 when that is a different superpowers session. A sync from an @mention thread then also
-updates the build's own checklist.
+updates the build's own checklist. Each target is rebuilt only if it is a superpowers
+session; after a sync tool the turn's session always is (ruling R16).
 
 Each rebuild is queued on the existing per-session write queue (`_SessionWrites`), so it
 never races the session's activities. A rebuild already queued for a session absorbs any
@@ -176,8 +182,11 @@ After a successful `url` attach whose URL matches `GITHUB_PR_RE`, inside a Linea
 session:
 
 - the turn's agent session gets `addedExternalUrls: [{label: "Pull request", url}]`;
-- that session is marked a superpowers session (§1.1, ruling R6) and the plan rebuild
-  (§1.2) is triggered;
+- no session is marked. The plan rebuild (§1.2) is requested for the turn's session and
+  the ticket's newest delegation session, each only if it is already a superpowers
+  session; an unmarked session keeps its todo plan (amended during implementation,
+  ruling R16, which amends R6 for the attach; was: that session is marked a superpowers
+  session, ruling R6, and the plan rebuild is triggered);
 - when the attached issue's newest delegation session (the build) is not the turn's
   session, as for an attach from an @mention thread, the build gets the same link,
   unmarked. The app's own attach comes back only as an echo that the router drops, so

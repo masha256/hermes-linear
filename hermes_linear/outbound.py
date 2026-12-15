@@ -854,9 +854,9 @@ class Outbound:
 
     def mark_and_rebuild(self, t: Target) -> None:
         """Mark ``t.sid`` as a superpowers session, then ``rebuild_plan(t)``: what a sync
-        tool and a PR attach (RET-308 §3.1, Ruling R6) do to the turn's session.
-        Synchronous, on the loop. Never raises: any error is one WARNING with the sid and
-        exception type. No stored session row: nothing is marked or rebuilt."""
+        tool does to the turn's session (RET-308 §1.1, Ruling R6; a PR attach never marks,
+        Ruling R16). Synchronous, on the loop. Never raises: any error is one WARNING with
+        the sid and exception type. No stored session row: nothing is marked or rebuilt."""
         try:
             store = self.a._store
             session = store.session(t.sid) if store is not None else None
@@ -870,17 +870,19 @@ class Outbound:
         self.rebuild_plan(t)
 
     def rebuild_plan(self, t: Target) -> None:
-        """Queue a plan rebuild for ``t.sid``, and for the ticket's newest delegation session
-        when that is another superpowers session (a sync from an @mention thread also
-        updates the build's own checklist). Synchronous, on the loop. Never raises: any
-        error is one WARNING with the sid and exception type."""
+        """Queue a plan rebuild for ``t.sid`` and for the ticket's newest delegation
+        session (a sync from an @mention thread also updates the build's own checklist),
+        each only if it is already a superpowers session: an ordinary session keeps its
+        todo plan (Ruling R16; a PR attach calls this directly). Synchronous, on the loop.
+        Never raises: any error is one WARNING with the sid and exception type."""
         try:
             store = self.a._store
             session = store.session(t.sid) if store is not None else None
             if store is None or session is None:
                 return
             plans = self.a.plans
-            plans.request(t.sid, session.issue_id)
+            if store.is_superpowers(t.sid):
+                plans.request(t.sid, session.issue_id)
             newest = store.newest_delegation_session(session.issue_id)
             if (newest is not None and newest.agent_session_id != t.sid
                     and store.is_superpowers(newest.agent_session_id)):
