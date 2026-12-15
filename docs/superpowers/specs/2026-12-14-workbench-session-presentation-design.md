@@ -32,6 +32,24 @@ A presentation write never fails a tool call or a turn.
 | Q5 | Dismissal and stop | (a) Detect dismissal, interrupt, and post no "Stopped."; log unhandled session actions at WARNING. (b) Un-delegation stops only sessions with a turn running or queued. (c) One test per stop path. |
 | S1+ | Select options longer than 256 characters (found in this thread) | A separate task in this ticket: numbered short values, full choices in the body, and the answer maps back to the full choice. |
 
+Rulings during implementation (each amends or settles the section named; the original
+wording is kept in parentheses there):
+
+| Ruling | Section | Decision |
+|---|---|---|
+| R2 | §6 | The re-post body also lists the full choices when values were shortened. |
+| R3 | §1.4 | The `Blocked` label is matched case-insensitively. |
+| R5 | §2 | The title write waits for the turn's ack (bounded) and is bounded itself; it never goes through the ack writer. |
+| R6 | §1.1, §1.2, §3.1 | A successful sync tool, task-state call or PR attach also marks the session. |
+| R7 | §1.2 | The plan snapshot read is bounded at 30 s; a queue reset clears the pending flag. |
+| R8 | §1.1 | A `skill_view` counts only when its result has `success: true`. |
+| R9 | §3.1 | An attach also links the attached issue's build session when that isn't the turn's session. |
+| R10 | §3.1 | A different ticket's superpowers build gets its own rebuild request. |
+| R11 | §4 | Commentary = `_interim_send` and resolved via `reply_to_message_id`. |
+| R13 | §5.1 | A new turn clears the dismissed flag. |
+| R14 | §5.1 | Another session action interrupts only with `dismissedAt` set (replaces "any other action"). |
+| R15 | §5.1 | Nothing is posted to a dismissed session until a new turn. |
+
 ## Facts measured before the design (2026-12-14, on this session `2b23d741…`)
 
 - `agentSessionUpdate.summary` was accepted and stored. Linear had auto-titled the session
@@ -63,8 +81,16 @@ coroutine.
 
 - A session becomes a **superpowers session** when a turn of it finishes a `skill_view`
   call whose `name` argument is `linear:manage-superpowers` (or ends in
-  `manage-superpowers`). The existing tool hook (`Outbound.tool_event`, phase `finish`,
-  result not an error) sees that call.
+  `manage-superpowers`). The existing tool hook (`Outbound.tool_event`, phase `finish`)
+  sees that call. It counts only when the status is not an error AND the result JSON has
+  `success: true`, because Hermes's `skill_view` reports a missing skill as
+  `{"success": false}` with no error status (amended during implementation, ruling R8;
+  was: "result not an error").
+- A successful `linear_sync_spec`, `linear_sync_plan` or `linear_task_state` call, and a
+  PR attach (§3.1), also mark the turn's session before its rebuild. These tools exist
+  only in that flow, so the derived plan and the todo suppression stay consistent
+  (amended during implementation, ruling R6; was: only the skill load marks). The PR
+  attachment webhook (§3.2) never marks a session.
 - The new store table `superpowers_sessions(agent_session_id PRIMARY KEY, issue_id, at)`
   records it, so the mark survives restarts and reconnects.
 - For a superpowers session, `tool_event` skips the todo-tool plan write. All other
@@ -75,9 +101,10 @@ coroutine.
 The plan is rebuilt after each of these, when it succeeds (the result JSON has `ok: true`
 for the `linear_*` tools):
 
-- the skill load above (this also marks the session);
-- `linear_sync_spec`, `linear_sync_plan` and `linear_task_state`;
-- `linear_attach` with a GitHub PR URL (§3.1);
+- the skill load above;
+- `linear_sync_spec`, `linear_sync_plan` and `linear_task_state` (each also marks the
+  session, §1.1, ruling R6);
+- `linear_attach` with a GitHub PR URL (§3.1; also marks the session, ruling R6);
 - a PR attachment webhook (§3.2), when the target session is a superpowers session.
 
 A rebuild targets the turn's agent session, plus the ticket's newest delegation session
@@ -86,7 +113,10 @@ updates the build's own checklist.
 
 Each rebuild is queued on the existing per-session write queue (`_SessionWrites`), so it
 never races the session's activities. A rebuild already queued for a session absorbs any
-later request (one pending flag per session): it reads Linear only when it runs.
+later request (one pending flag per session): it reads Linear only when it runs. The
+snapshot read is bounded by `PLAN_READ_TIMEOUT_S` (30 s), and the pending flag is cleared
+when the queue is reset, so a hung read or a disconnect never leaves the queue or the flag
+stuck (added during implementation, ruling R7).
 
 ### 1.3 What it reads
 
@@ -107,7 +137,7 @@ sync tools use). A child counts as a task only when its title matches `MANAGED_T
 | Design | completed once a Spec exists; otherwise inProgress |
 | Spec | pending with no Spec; inProgress with a Spec and no Plan; completed once a Plan exists |
 | Plan | pending with no Plan; inProgress with a Plan and no task started; completed once any task is started, completed or canceled |
-| `T<n> · <name>` | backlog, unstarted or triage → pending; started → inProgress; completed → completed; canceled → canceled. A task with the team's `Blocked` label gets ` (blocked)` appended to its content |
+| `T<n> · <name>` | backlog, unstarted or triage → pending; started → inProgress; completed → completed; canceled → canceled. A task with the team's `Blocked` label gets ` (blocked)` appended to its content. The label name is matched case-insensitively, like `linear_task_state`'s lookup (settled during implementation, ruling R3) |
 | Pull request | completed when the ticket has a GitHub PR attachment (`GITHUB_PR_RE`); inProgress when tasks exist and all are completed or canceled; otherwise pending |
 
 Limits: at most 95 task entries (the first 95 by `n`, then one `… N more tasks` entry with
@@ -128,8 +158,11 @@ the stored plan unchanged. Tool results are never altered. A rebuild for a sessi
   runs (newlines included) collapse to one space, and the result is cut to 255
   characters (`…` as the last character when cut). With no title in the payload, no
   `SetTitle` is emitted.
-- The adapter queues it on the ack writer. It never blocks or fails the turn, and a
-  failure logs a WARNING.
+- The adapter spawns the write. It first waits for the turn's ack (shielded, bounded by
+  `ACK_TIMEOUT_S`; a slow or failed ack is ignored), then writes the title, itself bounded
+  by `ACK_TIMEOUT_S`. It does not go through the ack writer, where one failure would mark
+  acks degraded. It never blocks or fails the turn, and a failure logs a WARNING (amended
+  during implementation, ruling R5; was: "The adapter queues it on the ack writer.").
 - `sessions_open`: when the plugin itself **creates** a new session on a delegated
   ticket, it sets the same title once. A reused existing session is left alone.
 - The title is never written again, so a human rename sticks.
@@ -143,7 +176,16 @@ After a successful `url` attach whose URL matches `GITHUB_PR_RE`, inside a Linea
 session:
 
 - the turn's agent session gets `addedExternalUrls: [{label: "Pull request", url}]`;
-- the plan rebuild (§1.2) is triggered.
+- that session is marked a superpowers session (§1.1, ruling R6) and the plan rebuild
+  (§1.2) is triggered;
+- when the attached issue's newest delegation session (the build) is not the turn's
+  session, as for an attach from an @mention thread, the build gets the same link,
+  unmarked. The app's own attach comes back only as an echo that the router drops, so
+  the webhook path (§3.2) never does this (amended during implementation, ruling R9; was:
+  only the turn's agent session gets the link);
+- when the attached issue is a different ticket from the turn's, its build session, if it
+  is a superpowers session, gets a rebuild request of its own, since §1.2's rebuild only
+  covers the turn's ticket (amended during implementation, ruling R10).
 
 A failure of the link write logs a WARNING, and the attach result stays `ok: true`.
 `ALREADY_LINKED` also adds the link: it is idempotent, and the agent may be attaching
@@ -161,10 +203,14 @@ a denied actor gets neither the link nor the context.
 
 ## 4. `continue` on commentary (Q4)
 
-- In `Outbound.send`, a send that `_classify` marks as `thought` and that resolved
-  `via == "reply_to_message_id"` is agent commentary. It is now posted as
-  `renderer.response(body)` with `signal="continue"`. It is not recorded in `responded`,
-  so the turn's final reply is still its first real response.
+- In `Outbound.send`, a send that `_classify` marks as `thought`, that carries
+  `_interim_send` and that resolved `via == "reply_to_message_id"` is agent commentary.
+  It is now posted as `renderer.response(body)` with `signal="continue"`. It is not
+  recorded in `responded`, so the turn's final reply is still its first real response.
+  A streamed preview (`expect_edits`) also carries `reply_to_message_id` but no
+  `_interim_send`, so it stays a thought (amended during implementation, ruling R11; was:
+  "a send that `_classify` marks as `thought` and that resolved
+  `via == "reply_to_message_id"`").
 - Gateway status lines (Working…, Still working…, the stuck warning, the queued ack,
   exec-approval fallback text) never resolve via `reply_to_message_id`. They stay
   ephemeral thoughts.
@@ -180,10 +226,14 @@ a denied actor gets neither the link nor the context.
 
 ### 5.1 Dismissal
 
-- Router: an `AgentSessionEvent` whose action is not `created` or `prompted`, or any
-  such event whose `agentSession.dismissedAt` is set, becomes
-  `Interrupt(sid, dismissed=True)`. A `prompted` event with `dismissedAt` set
-  interrupts instead of starting a turn.
+- Router: an `AgentSessionEvent` whose action is not `created` or `prompted` becomes
+  `Interrupt(sid, dismissed=True)` only when its `agentSession.dismissedAt` is set;
+  otherwise it is logged and ignored. A `prompted` event with `dismissedAt` set
+  interrupts instead of starting a turn. A self-stop on the app's own presentation writes
+  would break every build, and the delegate-removed update (§5.2) still stops delegation
+  sessions (amended during implementation, ruling R14; was: "an `AgentSessionEvent`
+  whose action is not `created` or `prompted`, or any such event whose
+  `agentSession.dismissedAt` is set, becomes `Interrupt(sid, dismissed=True)`").
 - Unhandled actions are logged at WARNING: the action, plus the sorted top-level keys of
   `agentSession` and `agentActivity`. No content is logged. This shows what Linear
   really sends on the live test.
@@ -193,6 +243,11 @@ a denied actor gets neither the link nor the context.
   idle path (`turns.py` today) nor from `Outbound._answer_stopped` after the gateway's
   stop. A `dismissed` set on `Outbound`, keyed by agent session, suppresses both. The
   stopped turn is still marked answered, so no fallback or error activity follows.
+- While a session is in that set, nothing at all is posted to it: every thought, action,
+  commentary, response and error is dropped with a DEBUG log (added during
+  implementation, ruling R15).
+- A new turn of the session (a later prompt) clears the flag, so a re-prompted session
+  gets "Stopped." again on a later stop (added during implementation, ruling R13).
 - A dismissal that removes the delegate also arrives as the delegate-removed Issue
   update (§5.2). Both paths may run; the second finds nothing in flight or queued.
 
@@ -228,7 +283,9 @@ response on the stopped session and no later activity:
   is longer than `OPTION_VALUE_MAX = 256` characters, every option becomes
   `f"{i}. {choice}"` cut to 256 characters (with `…`). For consistency the whole set is
   numbered, not just the long ones. The elicitation body gets the full choices appended
-  as a numbered list.
+  as a numbered list. The re-post's one-line pointer body gets the same list, since the
+  pointer alone would leave only the cut options visible (amended during implementation,
+  ruling R2; was: the list on the original elicitation only).
 - The control row keeps the full choices. Answer resolution maps a value equal to one of
   the short options back to its full choice before resolving the clarify. That covers
   the re-post too, because it calls `_elicit` with the same row.
@@ -271,13 +328,20 @@ response on the stopped session and no later activity:
 5. @mention Neo on another ticket, then dismiss that session. Record what arrives.
 6. A clarify with a 300-character option renders as a select, and the answer maps back.
 
-## 9. Verify during implementation
+## 9. Verified during implementation
 
-- Commentary: confirm in Hermes (`gateway/run_turn.py` interim assistant messages) that
-  commentary sends carry `reply_to_message_id` and gateway status sends don't, so
-  `via == "reply_to_message_id"` is the right discriminator.
-- `skill_view` hook event: the `name` argument shape for plugin skills (`linear:…`).
-- How a select answer arrives (`prompted` body = option value) for the §6 mapping.
+(This section listed three items to verify; their results follow.)
+
+- Commentary (Task 6 Step 0, Hermes `a428f5344f`, probe through the real gateway code):
+  commentary sends carry `reply_to_message_id` and `_interim_send`; no gateway status send
+  (stuck warning, background review, approval text) carries `reply_to_message_id`, in
+  ticket chats and mention threads alike. The discriminator is both markers plus
+  `via == "reply_to_message_id"` (§4, ruling R11). Recorded in
+  `docs/hermes-integration-notes.md` Q1.
+- `skill_view` hook event: the args are `{name}` (`linear:manage-superpowers` for the
+  plugin skill, matched by suffix), and the result is JSON with `success` (§1.1, ruling R8).
+- Select answers arrive as the chosen option's value in the `prompted` body, which the §6
+  mapping relies on. The live test (§8.1 step 6) confirms the exact echo.
 
 ## Out of scope
 

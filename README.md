@@ -68,13 +68,19 @@ A write outside the ticket asks first, with **Allow once** / **Deny**:
 | Edit the ticket or its project | Same as a plain comment: recorded, then summarized on the next turn. |
 | @mention the agent in another thread on a delegated ticket | The agent answers there, in the same ticket session. |
 | @mention the agent on a ticket that isn't delegated | A one-off session for that thread only. |
+| Open a delegated session in Workbench or the agent panel | Its title is `<ID> · <ticket title>`, set once when the session starts, so your own rename sticks. @mention sessions keep Linear's title. |
+| Follow a *build with hermes* session | Its checklist shows Design, Spec, Plan, each `T<n>` task and Pull request, built from the ticket. It refreshes when the agent syncs, moves a task or attaches a PR; other sessions show the agent's todo list. |
+| Attach a GitHub PR to a delegated ticket, or have the agent attach one | The session shows a "Pull request" link to it, and a build session's checklist marks the Pull request entry done. |
+| Watch a turn in progress | What the agent says between tool calls appears as replies, and the session stays active until the final answer. |
 | Press **Stop** | The running turn stops, and the agent says what it finished. |
+| Dismiss the agent session | The running turn stops without a reply, and nothing more is posted there until you prompt it again. |
 | Answer an approval or question pick-list | The agent carries on. Free text never counts as approving a risky action. |
+| Get a question whose options are too long for a pick-list | Options over Linear's 256-character limit are numbered and shortened, with the full choices listed in the question. Picking one gives the agent the full choice. |
 | The agent wants to write outside its ticket tree | It asks with an **Allow once / Deny** pick-list first. See [Write scope](#write-scope). |
 | Ask the agent in Slack, Telegram, the CLI or cron to change a ticket | Hermes asks in that chat first. See [Outside a Linear session](#outside-a-linear-session). |
 | Remove the delegation | Any running turn stops. Re-delegating resumes the same session, unless the ticket is Done or Canceled. |
 
-Tool calls show up in Linear's agent panel as actions, commentary as thoughts, and the final answer as a comment in the thread. Prompts that arrive together (from two threads, say) run one after the other.
+Tool calls show up in Linear's agent panel as actions, status lines such as "Working…" as thoughts, and the final answer as a comment in the thread. Prompts that arrive together (from two threads, say) run one after the other.
 
 ## Agent tools
 

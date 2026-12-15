@@ -170,6 +170,14 @@ participates in that dedup (`gateway/run_turn_runner.py:284-288`). Suppression h
 adapter needs a turn-end fallback (see Q5: `on_processing_complete`). If no `response` was posted for
 the turn, it promotes the last `thought` to the `response`. **Live-verify in T13.**
 
+Update 2026-12-14 (Hermes `a428f5344f`, RET-308 Task 6 probe): commentary still reaches `send()`
+with `reply_to_message_id` plus `_interim_send` (`stream_consumer_fallback.py:535-560`,
+`stream_consumer.py:274-285`), in ticket chats and mention threads alike. Gateway status sends
+(stuck warning, background review, approval text) never carry `reply_to_message_id`. So rule 1
+is split: an `_interim_send` that resolved through (b) is agent commentary, posted as a
+`response` with `signal: continue` (the session stays active, and it is not the turn's final).
+Every other `_interim_send` stays a `thought`, and so does an `expect_edits` preview.
+
 Decision: default
 
 ## Q2. Tool hooks in gateway turns
