@@ -234,9 +234,34 @@ async def test_other_action_dismisses_and_warns_keys_only(ctx, store, caplog, ac
     assert store.session(M_SID) is None  # nothing recorded for a dismissal
 
 
+@pytest.mark.parametrize("action", ["updated", "dismissed", None])
+@pytest.mark.parametrize("dismissed_at", ["absent", None, ""])
+async def test_other_action_without_dismissed_at_is_ignored(ctx, store, caplog, action,
+                                                           dismissed_at):
+    """R14: an unknown action stops the session only when ``dismissedAt`` is set."""
+    ev = copy.deepcopy(PROMPTED)
+    ev["action"] = action
+    if dismissed_at != "absent":
+        ev["agentSession"]["dismissedAt"] = dismissed_at
+    ev["agentActivity"]["content"]["body"] = SENTINEL
+    with caplog.at_level("WARNING", logger="hermes_linear.router"):
+        out = await route(ev, ctx)
+    assert len(out) == 1 and isinstance(out[0], Ignore), out
+    assert not any(isinstance(d, Interrupt) for d in out)
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert repr(action) in msg
+    assert repr(sorted(ev["agentSession"])) in msg
+    assert repr(sorted(ev["agentActivity"])) in msg
+    assert SENTINEL not in caplog.text
+    assert store.session(M_SID) is None
+
+
 async def test_other_action_without_activity_uses_session_id(ctx, caplog):
     ev = {"type": "AgentSessionEvent", "action": "updated",
-          "agentSession": {"id": "s-x", "issueId": "i-x"}}
+          "agentSession": {"id": "s-x", "issueId": "i-x",
+                           "dismissedAt": "2026-12-14T10:00:00.000Z"}}
     with caplog.at_level("WARNING", logger="hermes_linear.router"):
         assert await route(ev, ctx) == [Interrupt("s-x", dismissed=True)]
     assert "[]" in caplog.text  # agentActivity keys: none

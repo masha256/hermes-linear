@@ -217,5 +217,58 @@ async def test_path8_dismissal_posts_nothing(env, monkeypatch, state):
         assert [e.text for e in gw.events if e.text.endswith("more")] == []
 
 
+# 8b. R15: after a dismissal of a handed-off turn, the agent's own output racing the stop
+# (commentary, a final, a 'more' response, thoughts, actions, elicitations, errors, typing,
+# heartbeats) never reaches Linear.
+async def test_path8_agent_output_after_dismissal_posts_nothing(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    first = gw.events[0]
+    mid = first.message_id
+    n = len(client.activities)
+    await deliver(a, dismissal())
+    assert gw.events[-1].text == "/stop"
+    stop_mid = gw.events[-1].message_id
+    sends = [
+        await a.send(D_CHAT, "commentary", metadata={
+            "thread_id": None, "reply_to_message_id": mid, "_interim_send": True}),
+        await a.send(D_CHAT, "final", reply_to=mid, metadata={"notify": True}),
+        await a.send(D_CHAT, "more", reply_to=mid, metadata={"notify": True}),
+    ]
+    assert all(r.success for r in sends), sends
+    a.outbound.typing(D_CHAT, META)
+    await a.outbound._post(D_SID, {"type": "thought", "body": "heartbeat"}, ephemeral=True)
+    await a.outbound._post(D_SID, {"type": "action", "action": "terminal", "parameter": "ls"})
+    await a.outbound._post(D_SID, {"type": "elicitation", "body": "Which?"})
+    await a.outbound._post(D_SID, {"type": "error", "body": "late error"})
+    await a.send(D_CHAT, "⚡ Stopped.", reply_to=stop_mid, metadata={"notify": True})
+    await complete(a, first, ProcessingOutcome.CANCELLED)
+    await settle(a, 0.1)
+    assert session_acts(client, D_SID, n) == []
+
+
+# R15: a new turn after the dismissal posts normally again.
+async def test_new_turn_after_dismissal_posts_again(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    first = gw.events[0]
+    await deliver(a, dismissal())
+    await complete(a, first, ProcessingOutcome.CANCELLED)
+    await settle(a, 0.05)
+    n = len(client.activities)
+    await deliver(a, prompted(D_SID, D_ISSUE, "again", "act-again"))
+    turn = gw.events[-1]
+    assert turn.text.endswith("again")
+    await a.send(D_CHAT, "commentary", metadata={
+        "thread_id": None, "reply_to_message_id": turn.message_id, "_interim_send": True})
+    await a.send(D_CHAT, "answer", reply_to=turn.message_id, metadata={"notify": True})
+    await complete(a, turn)
+    await settle(a, 0.05)
+    acts = session_acts(client, D_SID, n)
+    assert acts[0][0] == "thought"  # the new turn's ack
+    assert ("response", "commentary", "continue") in acts
+    assert_one_final(client, D_SID, "answer", n)
+
+
 def bodies_of(client, kind):
     return [c.get("body") for _s, c, *_ in client.activities if c["type"] == kind]

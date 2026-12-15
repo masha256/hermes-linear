@@ -594,9 +594,13 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return self.turns.enqueue(d, human=human)
 
     async def _post_ack(self, sid: str, content: dict, **kw) -> bool:
+        if self.outbound.drop_dismissed(sid, content):  # R15: success, nothing posted
+            return True
         return bool(self._ack_writer) and await self._ack_writer.post(sid, content, **kw)
 
     async def _post_response(self, sid: str, content: dict, **kw) -> bool:
+        if self.outbound.drop_dismissed(sid, content):  # R15: success, nothing posted
+            return True
         return bool(self._writer) and await self._writer.post(sid, content, **kw)
 
     def _base_session_key(self, event: MessageEvent) -> str | None:

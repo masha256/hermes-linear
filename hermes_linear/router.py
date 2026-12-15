@@ -177,13 +177,15 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
     activity = _d(event.get("agentActivity"))
     sid = session.get("id") or activity.get("agentSessionId")
     if action not in ("created", "prompted"):
-        # RET-308 §5.1: treated as a dismissal. Keys only, never content: this shows what
-        # Linear really sends.
+        # RET-308 §5.1 (R14): a dismissal only when ``dismissedAt`` is set. Keys only, never
+        # content: this shows what Linear really sends.
+        dismissed = bool(session.get("dismissedAt"))
         log.warning("linear: unhandled agent session action %r (agentSession keys %s, "
-                    "agentActivity keys %s); stopping the session without a reply",
-                    action, sorted(session), sorted(activity))
-        if not sid:
-            return [Ignore(f"unhandled agent session action {action!r} without session")]
+                    "agentActivity keys %s); %s",
+                    action, sorted(session), sorted(activity),
+                    "stopping the session without a reply" if dismissed else "ignored")
+        if not sid or not dismissed:
+            return [Ignore(f"unhandled agent session action {action!r}")]
         return [Interrupt(sid, dismissed=True)]
     if sid and session.get("dismissedAt"):  # §5.1: a dismissed session never starts a turn
         return [Interrupt(sid, dismissed=True)]
