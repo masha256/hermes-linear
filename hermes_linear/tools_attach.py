@@ -162,18 +162,20 @@ async def _attach(ctx: agent_tools.ToolContext, a: dict) -> dict:
     except LinearError as exc:
         text = f"{exc.detail or ''}\n{exc}"
         if exc.code == "INPUT_ERROR" and _ALREADY_LINKED_RE.search(text):
-            await _session_pr_link(ctx, url)  # the session may lack it (RET-308 §3.1)
+            await _session_pr_link(ctx, url, issue["id"])  # the session may lack it (§3.1)
             return {"ok": False, "error": "ALREADY_LINKED", "message": _message(exc)}
         return {"ok": False, "error": exc.code or "LINEAR_ERROR", "message": _message(exc)}
-    await _session_pr_link(ctx, url)
+    await _session_pr_link(ctx, url, issue["id"])
     return {"ok": True, "attachment_id": att.get("id"), "issue": issue.get("identifier"),
             "url": att.get("url") or url}
 
 
-async def _session_pr_link(ctx: agent_tools.ToolContext, url: str) -> None:
+async def _session_pr_link(ctx: agent_tools.ToolContext, url: str, issue_id: str) -> None:
     """RET-308 §3.1: a PR attached inside a Linear session also goes on the turn's own agent
     session, which is then marked a superpowers session and its plan rebuilt (Ruling R6,
-    the same as a sync tool). Runs in the tool body, which ``_tool`` runs on the adapter
+    the same as a sync tool). The attached issue ``issue_id``'s newest delegation session
+    gets the link too when it is another session (Ruling R9), unmarked. Runs in the tool
+    body, which ``_tool`` runs on the adapter
     loop (``run_on_adapter``), so ``Outbound`` is called directly (Ruling R1). Never raises
     and never changes the attach result."""
     if not GITHUB_PR_RE.match(url) or not ctx.is_linear:
@@ -189,9 +191,45 @@ async def _session_pr_link(ctx: agent_tools.ToolContext, url: str) -> None:
     key, turn = found
     sid = turn.decision.agent_session_id
     await presentation.add_pr_link(ctx.client, sid, url)
+    build = _build_session(ctx, issue_id, sid)
+    if build is not None:  # unmarked: R6 marks only the turn's session
+        await presentation.add_pr_link(ctx.client, build, url)
     outbound = getattr(ctx.adapter, "outbound", None)
     if outbound is not None:
         outbound.mark_and_rebuild(Target(sid, turn.mid, key, "tool"))
+        if build is not None:
+            _rebuild_other_build(ctx, issue_id, sid, build)
+
+
+def _build_session(ctx: agent_tools.ToolContext, issue_id: str, sid: str) -> str | None:
+    """Ruling R9: the attached issue's newest delegation session when it isn't the turn's
+    own (a PR attached from an @mention thread). The app's own attach webhook is an echo,
+    so this is the only path that puts the PR on the build. Never raises."""
+    try:
+        store = getattr(ctx.adapter, "_store", None)
+        row = store.newest_delegation_session(issue_id) if store is not None else None
+    except Exception as exc:  # noqa: BLE001 - the attach itself succeeded
+        log.warning("linear: PR link build lookup for session %s failed: %s", sid,
+                    type(exc).__name__)
+        return None
+    return row.agent_session_id if row is not None and row.agent_session_id != sid else None
+
+
+def _rebuild_other_build(ctx: agent_tools.ToolContext, issue_id: str, sid: str,
+                         build: str) -> None:
+    """``rebuild_plan`` covers the newest delegation session of the turn's own ticket. When
+    the attached issue is another ticket, request its superpowers build's rebuild here (its
+    Pull request entry follows the issue's attachments), so no session is rebuilt twice."""
+    try:
+        store = ctx.adapter._store
+        own = store.session(sid)
+        if own is not None and own.issue_id == issue_id:
+            return  # rebuild_plan(turn) already requested it
+        if store.is_superpowers(build):
+            ctx.adapter.plans.request(build, issue_id)
+    except Exception as exc:  # noqa: BLE001 - a presentation write never fails a caller
+        log.warning("linear: plan rebuild request for session %s failed: %s", build,
+                    type(exc).__name__)
 
 
 linear_attach = agent_tools._tool(_parse_attach, _attach, gated="linear_attach",
