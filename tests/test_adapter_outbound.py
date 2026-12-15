@@ -26,6 +26,7 @@ from gateway.platforms.event import ProcessingOutcome
 
 from hermes_linear import constants, hooks
 from hermes_linear import outbound as outbound_mod
+from hermes_linear import sessions_open as sessions_open_mod
 from hermes_linear.adapter import ADAPTERS, LinearAdapter
 from hermes_linear.store import Store
 
@@ -544,6 +545,44 @@ async def test_clarify_free_text_and_select(env):
     assert content == {"type": "elicitation", "body": "Anything else?"} and signal is None
     row = store.control_for_session(M_SID)
     assert (row.request_id, row.kind, row.session_key) == ("clar-2", "clarify", "sk")
+
+
+LONG = "x" * 300
+
+
+async def test_clarify_long_choices_posts_numbered_select(env):
+    """Spec §6 (RET-312): Linear refuses an option value over 256 chars, so the whole set
+    is numbered and cut; the body lists the full choices; the row keeps them."""
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    n = len(client.activities)
+    res = await a.send_clarify(M_ISSUE, "Which plan?", [LONG, "b"], "clar-1", "sk",
+                               metadata={"thread_id": M_SID})
+    assert res.success
+    assert len(client.activities) == n + 1  # one elicitation
+    sid, content, eph, signal, smeta = client.activities[-1]
+    assert (sid, content["type"], signal) == (M_SID, "elicitation", "select")
+    values = [o["value"] for o in smeta["options"]]
+    assert all(len(v) <= 256 for v in values)
+    assert values[1] == "2. b" and values[0].startswith("1. x") and values[0].endswith("…")
+    assert [o["label"] for o in smeta["options"]] == values
+    assert content["body"] == f"Which plan?\n\n1. {LONG}\n2. b"
+    assert tuple(store.control("clar-1").choices) == (LONG, "b")  # full choices kept
+
+
+async def test_clarify_long_choice_answer_resolves_full_choice(env, monkeypatch):
+    a, client, gw, store, order = env
+    got = []
+    monkeypatch.setattr(sessions_open_mod, "_resolve_clarify",
+                        lambda rid, answer: got.append((rid, answer)) or True)
+    await deliver(a, MENTION)
+    await a.send_clarify(M_ISSUE, "Which plan?", [LONG, "b"], "clar-1", "sk",
+                         metadata={"thread_id": M_SID})
+    value = client.activities[-1][4]["options"][0]["value"]
+    assert len(value) <= 256 and value != LONG  # the click carries the shortened value
+    await deliver(a, prompted(M_SID, M_ISSUE, value, "act-c"))
+    assert got == [("clar-1", LONG)]
+    assert store.control("clar-1") is None
 
 
 async def test_expired_clarify_posts_thought_and_drops_control(env):

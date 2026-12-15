@@ -513,11 +513,17 @@ class Outbound:
                 ) -> asyncio.Future:
         """Queue the elicitation of a control (the original post and the re-post): approvals
         offer ``renderer.approval_options()`` narrowed to ``choices``; a clarify offers its
-        choices, and no select at all when it has none."""
+        choices, and no select at all when it has none. Spec §6: a clarify choice over
+        ``renderer.OPTION_VALUE_MAX`` chars numbers and cuts the whole set
+        (``renderer.select_values``) and appends the full choices to the body as a
+        numbered list, on the re-post too (its pointer alone would leave them cut)."""
         if kind == "approval":
             options = [o for o in renderer.approval_options() if o["value"] in choices]
         else:
-            options = [{"label": v, "value": v} for v in choices]
+            values = renderer.select_values(choices)
+            options = [{"label": v, "value": v} for v in values]
+            if values != [str(c) for c in choices]:
+                question += "\n\n" + "\n".join(f"{i}. {c}" for i, c in enumerate(choices, 1))
         kw: dict[str, Any] = {}
         if kind == "approval" or options:
             kw = {"signal": "select", "signal_metadata": {"options": options}}

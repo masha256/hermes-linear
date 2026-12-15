@@ -254,7 +254,8 @@ class SessionOpener:
             await self.answer_pending(d, row)
             return
         if d.kind == "clarify":
-            ok = _resolve_clarify(d.request_id, d.answer)
+            # Spec §6: a click on a shortened option resolves with the full choice.
+            ok = _resolve_clarify(d.request_id, renderer.full_choice(d.answer, row.choices))
             store.drop_control(d.request_id)
             if not ok:
                 await post(sid, renderer.thought(STALE_CLARIFY_TEXT))
@@ -294,7 +295,8 @@ class SessionOpener:
         sid = d.agent_session_id
         if row.kind == "clarify":
             self.drop_pending([row])
-            await self._start_answer_turn(d, f'Answer to "{row.question}": {d.answer}')
+            answer = renderer.full_choice(d.answer, row.choices)  # spec §6
+            await self._start_answer_turn(d, f'Answer to "{row.question}": {answer}')
             return
         allowed = [c for c in _APPROVAL_CHOICES if c in row.choices] or list(_APPROVAL_CHOICES)
         choice = renderer.parse_approval_answer(d.answer)
