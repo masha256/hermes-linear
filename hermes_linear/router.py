@@ -41,8 +41,10 @@ from .models import (
     Reply,
     ResolveControl,
     SetMode,
+    SetTitle,
     StartTurn,
 )
+from .presentation import session_title
 from .store import SessionRow, Store, Ticket
 
 ACK_TEXT = "On it"
@@ -238,10 +240,15 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
             if parent:  # RET-107: no turn, no delegated mode
                 return [Reply(sid, issue_id, task_ticket_text(parent))]
             gen = _delegation_generation(ticket, ticket.state_type)
-            return [
+            out: list[Decision] = [
                 SetMode(issue_id, "delegated", gen),
                 turn(ticket_chat_id(issue_id, gen), None, prompt_context, True),
             ]
+            ident = issue.get("identifier") or ticket.identifier
+            title = session_title(ident, issue.get("title")) if ident else None
+            if title is not None:  # RET-308 §2: set once, here only; a human rename sticks
+                out.append(SetTitle(sid, title))
+            return out
         if ticket.mode == "delegated":  # §6.2.3 mention joins the ticket session
             body = _thread_portion(prompt_context)
             return [turn(ticket_chat_id(issue_id, ticket.generation), None, body, False)]

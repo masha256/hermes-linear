@@ -40,6 +40,7 @@ class OutClient(FakeClient):
     def __init__(self, order):
         super().__init__(order)
         self.updates: list[tuple] = []
+        self.summaries: list[tuple] = []  # update_session(summary=) title writes
         self.added_urls: list[tuple] = []
         self.type_delay: dict[str, float] = {}  # activity type -> seconds
         self.fail_types: set[str] = set()
@@ -75,11 +76,13 @@ class OutClient(FakeClient):
         return await super().create_activity(sid, content, **kw)
 
     async def update_session(self, sid, *, plan=None, external_urls=None,
-                             added_external_urls=None):
+                             added_external_urls=None, summary=None):
+        if summary is not None:
+            self.summaries.append((sid, summary))
+            return
         self.updates.append((sid, plan, external_urls))
         if added_external_urls is not None:
             self.added_urls.append((sid, added_external_urls))
-        return True
 
     async def app_sessions_on_issue(self, issue_id):
         if self.app_delay:

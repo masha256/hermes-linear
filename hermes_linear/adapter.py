@@ -36,9 +36,9 @@ from .linear_client import LinearClient
 from .listener import ListenerProtocolError, ProfileEndpoint, error_text, get_listener
 from .outbound import Outbound, media_text
 from .models import (AddContext, AwaitDelegation, Fatal, Ignore, Interrupt, Refuse,
-                     Reply, ResolveControl, SetMode, StartTurn)
+                     Reply, ResolveControl, SetMode, SetTitle, StartTurn)
 from .router import RouterContext, route
-from .sessions_open import SessionOpener
+from .sessions_open import SessionOpener, write_session_title
 from .settings import (
     GLOBAL_ALLOWLIST_WARNING, Settings, SettingsError, load_scoped_settings, only_global_allowlist,
 )
@@ -524,6 +524,9 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self.opener.drop_pending(store.controls_for_issue(d.issue_id))
         elif isinstance(d, ResolveControl):
             await self.opener.resolve_control(d)
+        elif isinstance(d, SetTitle):  # RET-308 §2: fire-and-forget, after the turn's ack
+            if self._client is not None:
+                self._spawn(write_session_title(self._client, d.agent_session_id, d.text))
         elif isinstance(d, Interrupt):
             # Drop pending questions first: the stop's own response must not re-post them.
             self.opener.drop_pending(self._session_controls(d.agent_session_id))

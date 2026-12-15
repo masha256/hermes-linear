@@ -101,6 +101,14 @@ class SetMode:
 
 
 @dataclass(frozen=True)
+class SetTitle:
+    """Set the agent session's Workbench title once (RET-308 §2); never blocks the turn."""
+
+    agent_session_id: str
+    text: str
+
+
+@dataclass(frozen=True)
 class AwaitDelegation:
     """Wait up to ``deadline_s`` seconds for a delegation session to arrive.
 
@@ -134,6 +142,7 @@ Decision = Union[
     Refuse,
     Reply,
     SetMode,
+    SetTitle,
     AwaitDelegation,
     Fatal,
     Ignore,
@@ -151,5 +160,6 @@ __all__ = [
     "Reply",
     "ResolveControl",
     "SetMode",
+    "SetTitle",
     "StartTurn",
 ]

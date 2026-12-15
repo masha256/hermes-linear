@@ -76,6 +76,14 @@ class FakeClient:
         self.activity_delay: dict[str, float] = {}  # agent session id -> seconds
         self.snapshot_delay = 0.0
         self.issues: dict[str, dict] = {}  # issue_get by id (task sub-ticket guard)
+        self.fail_update = False  # update_session raises (RET-308 session title)
+
+    async def update_session(self, sid, *, plan=None, external_urls=None,
+                             added_external_urls=None, summary=None):
+        self.calls.append(("update_session", sid, summary))
+        self.order.append(("update_session", sid, summary))
+        if self.fail_update:
+            raise RuntimeError("secret detail")
 
     async def issue_get(self, issue_id):
         self.calls.append(("issue_get", issue_id))
@@ -268,7 +276,7 @@ def test_allow_all_env_prefix():
 async def test_ack_posted_before_handle_message(env):
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
-    kinds = [o[0] for o in order]
+    kinds = [o[0] for o in order if o[0] != "update_session"]  # the title is off-path
     assert kinds[:2] == ["activity", "handle"]
     assert order[0] == ("activity", "thought", "On it")
     sid, content, ephemeral, *_ = client.activities[0]
@@ -507,7 +515,7 @@ async def test_toplevel_comment_on_delegated_is_context_not_a_session(env):
     comment["data"]["issue"]["id"] = D_ISSUE
     await deliver(a, comment)
     assert len(gw.events) == 1
-    assert not [c for c in client.calls if "session" in c[0]]
+    assert not [c for c in client.calls if "session" in c[0] and c[0] != "update_session"]
     assert [s.agent_session_id for s in store.sessions_for_issue(D_ISSUE)] == [D_SID]
     assert not [x for x in client.activities if x[0] != D_SID]
     await deliver(a, prompted(D_SID, D_ISSUE, "next", "act-2"))
@@ -1037,3 +1045,85 @@ async def test_human_task_titled_child_still_delegates(task_env):
     await deliver(a, ev)
     assert responses(client) == [] and len(gw.events) == 1
     assert store.ticket(D_ISSUE).mode == "delegated"
+
+
+# ------------------------------------------- session title (RET-308 §2)
+
+
+def title_writes(client):
+    return [c[1:] for c in client.calls if c[0] == "update_session"]
+
+
+D_TITLE = f"RET-62 · {DELEGATION['agentSession']['issue']['title']}"
+
+
+async def test_set_title_written_after_ack(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    assert title_writes(client) == [(D_SID, D_TITLE)]
+    ack = order.index(("activity", "thought", "On it"))
+    assert order.index(("update_session", D_SID, D_TITLE)) > ack
+    assert len(gw.events) == 1
+
+
+async def test_set_title_failure_logged_turn_runs(env, caplog):
+    a, client, gw, store, order = env
+    client.fail_update = True
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, DELEGATION)
+    assert len(gw.events) == 1  # the turn still started
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "title" in r.getMessage()]
+    assert len(warns) == 1
+    assert D_SID in warns[0] and "RuntimeError" in warns[0]
+    assert "secret detail" not in caplog.text and D_TITLE not in caplog.text
+
+
+async def test_mention_writes_no_title(env):
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    assert len(gw.events) == 1 and title_writes(client) == []
+
+
+async def test_delegation_wait_new_session_titled_once(env):
+    a, client, gw, store, order = env
+    await deliver(a, issue_delegated_event(), issue_delegated_event())
+    await asyncio.sleep(0.2)
+    await a.wait_idle()
+    title = "RET-61 · Test ticket for neo"
+    assert title_writes(client) == [("sess-issue", title)]
+    ack = order.index(("activity", "thought", "On it"))
+    assert order.index(("update_session", "sess-issue", title)) > ack
+    assert len(gw.events) == 1
+
+
+async def test_delegation_wait_reused_session_not_titled(env):
+    a, client, gw, store, order = env
+    client.app_sessions = [{"id": "sess-old"}]
+    await deliver(a, issue_delegated_event())
+    await asyncio.sleep(0.2)
+    await a.wait_idle()
+    assert len(gw.events) == 1 and title_writes(client) == []
+
+
+async def test_delegation_wait_title_failure_turn_runs(env, caplog):
+    a, client, gw, store, order = env
+    client.fail_update = True
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, issue_delegated_event())
+        await asyncio.sleep(0.2)
+        await a.wait_idle()
+    assert len(gw.events) == 1
+    assert "sess-issue" in caplog.text and "RuntimeError" in caplog.text
+
+
+async def test_declined_task_ticket_timer_path_not_titled(task_env):
+    a, client, gw, store, order = task_env
+    issue = ISSUE_DELEGATED["data"]["id"]
+    client.issues[issue] = task_issue(issue)
+    up = issue_delegated_event()
+    up["data"]["title"] = "T1 · Alpha"
+    await deliver(a, up)
+    await asyncio.sleep(0.2)
+    await a.wait_idle()
+    assert responses(client) == [("sess-issue", TASK_TEXT)] and title_writes(client) == []

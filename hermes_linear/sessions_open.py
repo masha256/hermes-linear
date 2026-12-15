@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable, Optional
 from . import questions, renderer, tool_approval
 from .constants import ACK_TIMEOUT_S
 from .models import AwaitDelegation, ResolveControl, StartTurn
+from .presentation import session_title
 from .router import ACK_TEXT, DEFAULT_AUTHOR, _session_key, message_id, ticket_chat_id, turn_header
 from .settings import Settings
 from .store import ControlRow, Store
@@ -36,6 +37,15 @@ _AUTO_START_STATES = frozenset({"backlog", "unstarted", "triage"})
 _APPROVAL_CHOICES = ("once", "session", "deny")
 #: How long a declined task sub-ticket delegation suppresses a second reply (RET-107).
 DECLINE_TTL_S = 600.0
+
+
+async def write_session_title(client: Any, sid: str, text: str) -> None:
+    """Set the session's Workbench title (RET-308 §2). Spawned, never awaited by a turn;
+    never raises: a failure logs one WARNING with the session id and error type only."""
+    try:
+        await client.update_session(sid, summary=text)
+    except Exception as exc:  # noqa: BLE001 - a title must never fail anything
+        log.warning("linear: session title on %s failed: %s", sid, type(exc).__name__)
 
 
 # Hermes control-plane calls (public API, imported lazily; module-level so tests can stub).
@@ -186,7 +196,8 @@ class SessionOpener:
         if d.decline and self.recently_declined(d.issue_id):
             return  # the delegation's `created` already got the reply
         actor = event.get("actor") or {}
-        info = (actor.get("id"), actor.get("name"), d.decline)
+        title = (event.get("data") or {}).get("title")  # the Issue webhook's ticket title
+        info = (actor.get("id"), actor.get("name"), d.decline, title)
         override = self._wait_override()
         wait = override if override is not None else d.deadline_s
         self.delegation_timers[d.issue_id] = asyncio.get_running_loop().call_later(
@@ -200,7 +211,8 @@ class SessionOpener:
             self.delegation_timers.pop(issue_id, None)
 
     async def open_delegated_session(self, issue_id: str, actor_id: str | None,
-                                     actor_name: str | None, decline: str | None = None) -> None:
+                                     actor_name: str | None, decline: str | None = None,
+                                     title: str | None = None) -> None:
         if issue_id not in self.delegation_timers:
             return  # a `created` arrived meanwhile
         del self.delegation_timers[issue_id]
@@ -213,13 +225,14 @@ class SessionOpener:
         elif ticket is None or ticket.mode != "delegated" or not actor_id:
             return
 
-        async def reuse_or_create() -> str:
+        async def reuse_or_create() -> tuple[str, bool]:
             existing = await client.app_sessions_on_issue(issue_id)
-            return existing[0]["id"] if existing else await client.create_session_on_issue(
-                issue_id)
+            if existing:
+                return existing[0]["id"], False
+            return await client.create_session_on_issue(issue_id), True
 
         try:  # bounded: this runs on the event worker; both calls share one deadline
-            sid = await asyncio.wait_for(reuse_or_create(), ACK_TIMEOUT_S)
+            sid, created = await asyncio.wait_for(reuse_or_create(), ACK_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 - includes TimeoutError
             log.error("linear: opening a session on %s failed: %s", issue_id, type(exc).__name__)
             return
@@ -239,6 +252,11 @@ class SessionOpener:
             text=f"{turn_header(ident, None, author)}\n\nYou have been delegated {ident}.",
             first_turn=True, ack=ACK_TEXT,
         ), human=True)
+        # RET-308 §2: title only a session we just created (a reused one keeps its title);
+        # spawned after the enqueue, so it follows the ack and never delays the turn.
+        text = session_title(ticket.identifier, title) if created and ticket.identifier else None
+        if text is not None and self._spawn is not None:
+            self._spawn(write_session_title(client, sid, text))
 
     # ------------------------------------------------------------ controls (§8.4)
 

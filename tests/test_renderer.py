@@ -155,7 +155,7 @@ class FakeClient:
         return "act-1"
 
     async def update_session(self, sid, *, plan=None, external_urls=None,
-                             added_external_urls=None):
+                             added_external_urls=None, summary=None):
         self.updates.append((sid, plan, external_urls, added_external_urls))
         if self.exc:
             raise self.exc

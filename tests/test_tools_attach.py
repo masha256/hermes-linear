@@ -565,7 +565,8 @@ def sessions(ws):
     """Record ``update_session`` calls on the fake workspace (it has no session model)."""
     seen: list[tuple] = []
 
-    async def update_session(sid, *, plan=None, external_urls=None, added_external_urls=None):
+    async def update_session(sid, *, plan=None, external_urls=None, added_external_urls=None,
+                             summary=None):
         seen.append((sid, plan, external_urls, added_external_urls))
 
     ws.update_session = update_session

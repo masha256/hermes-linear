@@ -17,6 +17,7 @@ from hermes_linear.models import (
     Reply,
     ResolveControl,
     SetMode,
+    SetTitle,
     StartTurn,
 )
 from hermes_linear.router import (
@@ -511,3 +512,59 @@ async def test_delegate_change_not_a_task_ticket_unchanged(store):
     ctx, _seen = _task_ctx(store, parent=None)
     out = await route(copy.deepcopy(ISSUE_DELEGATED), ctx)
     assert out == [SetMode(ISSUE, "delegated", 1), AwaitDelegation(ISSUE, DELEGATION_WAIT_S)]
+
+
+# --------------------------------------------- session title (RET-308 §2)
+
+
+def _titles(out):
+    return [d for d in out if isinstance(d, SetTitle)]
+
+
+async def test_delegation_created_emits_set_title(ctx, store):
+    ev = copy.deepcopy(DELEGATION)
+    ev["agentSession"]["issue"]["identifier"] = "RET-9"
+    ev["agentSession"]["issue"]["title"] = "Fix it"
+    out = await route(ev, ctx)
+    assert isinstance(out[0], SetMode) and len(_turns(out)) == 1
+    assert out[-1] == SetTitle(D_SID, "RET-9 · Fix it")
+    assert len(_titles(out)) == 1
+
+
+async def test_delegation_title_identifier_falls_back_to_ticket(ctx, store):
+    store.upsert_ticket(D_ISSUE, identifier="RET-7")
+    ev = copy.deepcopy(DELEGATION)
+    del ev["agentSession"]["issue"]["identifier"]
+    ev["agentSession"]["issue"]["title"] = "Fix  it\nnow"
+    out = await route(ev, ctx)
+    assert out[-1] == SetTitle(D_SID, "RET-7 · Fix it now")
+
+
+async def test_mention_created_no_set_title(ctx, store):
+    assert _titles(await route(copy.deepcopy(MENTION), ctx)) == []
+    store.set_mode(M_ISSUE, "delegated", 2)  # a mention joining a delegated ticket
+    assert _titles(await route(copy.deepcopy(MENTION), ctx)) == []
+
+
+async def test_prompted_no_set_title(ctx, store):
+    store.record_session(M_SID, M_ISSUE, M_ROOT, "delegation")
+    store.set_mode(M_ISSUE, "delegated", 1)
+    out = await route(copy.deepcopy(PROMPTED), ctx)
+    assert _turns(out) and _titles(out) == []
+
+
+async def test_declined_task_ticket_no_set_title(store):
+    ctx, _seen = _task_ctx(store)
+    out = await route(copy.deepcopy(DELEGATION), ctx)
+    assert [type(d) for d in out] == [Reply]
+
+
+@pytest.mark.parametrize("title", [None, "", "  \n "])
+async def test_created_without_issue_title_no_set_title(ctx, store, title):
+    ev = copy.deepcopy(DELEGATION)
+    if title is None:
+        del ev["agentSession"]["issue"]["title"]
+    else:
+        ev["agentSession"]["issue"]["title"] = title
+    out = await route(ev, ctx)
+    assert _turns(out) and _titles(out) == []
