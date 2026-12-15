@@ -79,7 +79,10 @@ def build_plan(snap: dict, app_user_id: str) -> list[dict]:
                else "inProgress" if has_plan else "pending"),
     ]
     for _n, title, state, labels in tasks[:TASK_ENTRIES_MAX]:
-        suffix = " (blocked)" if blocked_label in labels else ""
+        # Case-insensitive, like linear_task_state's label lookup.
+        blocked = any(isinstance(n, str) and n.casefold() == blocked_label.casefold()
+                      for n in labels)
+        suffix = " (blocked)" if blocked else ""
         plan.append(_entry(title + suffix, _TASK_STATUS.get(state, "pending")))
     if len(tasks) > TASK_ENTRIES_MAX:
         plan.append(_entry(f"… {len(tasks) - TASK_ENTRIES_MAX} more tasks", "pending"))

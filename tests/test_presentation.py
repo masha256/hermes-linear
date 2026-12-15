@@ -102,10 +102,19 @@ def test_plan_completed_once_any_task_done_or_canceled():
 def test_plan_blocked_label_suffix():
     snap = _snap(spec=True, plan=True, children=[
         _task(1, "started"), _task(2, "started", labels=["bug", "Blocked"]),
-        _task(3, labels=["blocked"]),  # case-sensitive: not the Blocked label
+        _task(3, labels=["blockers"]),  # not the Blocked label
     ])
     contents = [e["content"] for e in build_plan(snap, APP)]
     assert contents[3:6] == ["T1 · x", "T2 · x (blocked)", "T3 · x"]
+
+
+def test_plan_blocked_label_case_insensitive():
+    # Same lookup as linear_task_state (case-insensitive): a team label `blocked` counts.
+    snap = _snap(spec=True, plan=True, children=[
+        _task(1, labels=["blocked"]), _task(2, labels=["BLOCKED"]), _task(3, labels=["Blocked"]),
+    ])
+    contents = [e["content"] for e in build_plan(snap, APP)]
+    assert contents[3:6] == ["T1 · x (blocked)", "T2 · x (blocked)", "T3 · x (blocked)"]
 
 
 def test_plan_tasks_sorted_by_number():
