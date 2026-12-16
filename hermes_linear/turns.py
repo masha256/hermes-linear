@@ -19,16 +19,17 @@ like a completed turn (wait for the base's session guard, bounded) before the ne
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 
-from . import constants, renderer
-from .constants import ACK_TIMEOUT_S, SNAPSHOT_DESCRIPTION
+from . import chat_context, constants, renderer
+from .constants import ACK_TIMEOUT_S, PAYLOAD_LOG_CAP, SNAPSHOT_DESCRIPTION
 from .digest import fold
 from .models import StartTurn
 from .router import message_id as make_message_id
@@ -60,6 +61,8 @@ class Turn:
     safety: Optional[asyncio.TimerHandle] = None  # TURN_SAFETY_TIMEOUT_S watchdog
     stop_settle: Optional[asyncio.TimerHandle] = None  # STOP_SETTLE_S watchdog after /stop
     loud_stop: bool = False  # R21: a non-quiet stop reached the gateway for this turn
+    # RET-309 §5: chat-context keys shown in this turn; marked once it is admitted.
+    context_keys: list[str] = field(default_factory=list)
 
     def disarm(self) -> None:
         for handle in (self.safety, self.stop_settle):
@@ -113,6 +116,7 @@ class TurnEngine:
         base_busy: Callable[[str], bool],
         on_stop_unsettled: Callable[[Turn], None] = lambda turn: None,
         on_safety_expired: Callable[[Turn], None] = lambda turn: None,
+        linear: Callable[[], Any] = lambda: None,
     ) -> None:
         self._handle_message = handle_message
         self._build_source = build_source
@@ -127,6 +131,8 @@ class TurnEngine:
         self._base_busy = base_busy
         self._on_stop_unsettled = on_stop_unsettled  # posts Stopped. (outbound)
         self._on_safety_expired = on_safety_expired  # posts the timeout error (outbound)
+        self._linear = linear  # the LinearClient (chat-context reads, RET-309 §5)
+        self._context_logged: set[str] = set()  # chats whose first context read is logged
         self.queues: dict[Key, deque[Turn]] = {}
         self.inflight: dict[Key, Turn] = {}
         # Completed turns whose base task has not finished yet; release waits for it (Q5).
@@ -270,19 +276,23 @@ class TurnEngine:
         d = turn.decision
         if turn.ack is not None:
             await asyncio.wait({turn.ack}, timeout=ACK_TIMEOUT_S)  # ack before hand-off (§8.1)
-        ticket_session = d.thread_id is None
+        ticket_session = d.thread_id is None and d.issue_id is not None
         text = d.text
         items, watermark = ([], None)
-        if ticket_session:
+        snap = None
+        if d.issue_id is None:  # RET-309: a chat has no ticket; §5 context instead
+            block, turn.context_keys = await self._chat_context(store, d.agent_session_id)
+            if block:
+                text = f"{block}\n\n{text}"
+        elif ticket_session:
             items, watermark = store.pending_context_batch(d.issue_id)
             digest = fold(items) if items else None
             if digest:
                 text = f"{digest}\n\n{text}"
-        snap = None
-        if d.first_turn and ticket_session:
-            snap = await self._snapshot(d.issue_id)
-            if snap:
-                text = f"{text}\n\n{snapshot_block(snap)}"
+            if d.first_turn:
+                snap = await self._snapshot(d.issue_id)
+                if snap:
+                    text = f"{text}\n\n{snapshot_block(snap)}"
         store.record_turn(turn.mid, d.agent_session_id, d.chat_id, d.thread_id)
         self.last_outcome.pop(key, None)
         source = self._build_source(chat_id=d.chat_id, chat_type="dm", user_id=d.user_id,
@@ -309,8 +319,38 @@ class TurnEngine:
                 constants.TURN_SAFETY_TIMEOUT_S, self._safety_expired, key, turn)
         if items:
             store.consume_context(d.issue_id, turn.mid, up_to_id=watermark)
+        if turn.context_keys:  # RET-309 §5.6: shown only once the turn is admitted
+            store.mark_chat_context(d.agent_session_id, turn.context_keys)
         if d.first_turn and ticket_session and turn.human:
             await self._auto_start(d, snap)
+
+    async def _chat_context(self, store: Store, sid: str) -> tuple[str, list[str]]:
+        """RET-309 §5: the block of entries newly attached to chat ``sid`` and their keys.
+        Bounded; any failure gives no block and one WARNING, and the next turn retries."""
+        try:
+            return await asyncio.wait_for(self._read_chat_context(store, sid),
+                                          constants.CHAT_CONTEXT_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 - a turn is never failed over its context
+            log.warning("linear: chat context read failed for session %s: %s", sid,
+                        type(exc).__name__)
+            return "", []
+
+    async def _read_chat_context(self, store: Store, sid: str) -> tuple[str, list[str]]:
+        client = self._linear()
+        if client is None:
+            raise RuntimeError("no Linear client")
+        raw = await client.session_context(sid)
+        shown = store.chat_context_shown(sid)
+        if not shown and sid not in self._context_logged:  # spec §4: its shape is unknown
+            self._context_logged.add(sid)
+            log.info("linear: chat session %s first context read; payload=%s", sid,
+                     json.dumps(raw, default=str)[:PAYLOAD_LOG_CAP])
+        new, more = chat_context.select_new(raw.get("context"), shown)
+        issue_ids = chat_context.ids_of(new, "issue")
+        project_ids = chat_context.ids_of(new, "project")
+        issues = await client.issues_brief(issue_ids) if issue_ids else {}
+        projects = await client.projects_brief(project_ids) if project_ids else {}
+        return (chat_context.render(new, issues, projects, more), [key for key, _ in new])
 
     def _not_admitted(self, key: Key, turn: Turn) -> None:
         (log.debug if self._unadmitted_logged else log.warning)(

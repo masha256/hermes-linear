@@ -1396,3 +1396,58 @@ async def test_issue_details_query_has_documents(fake, client):
     fake.on("IssueGet", {"data": {"issue": ISSUE_NODE}})
     await client.issue_get("RET-1")  # QUERY_ISSUE_GET is not widened (spec §1.3)
     assert "documents" not in fake.gql_calls("IssueGet")[0].json["query"]
+
+
+# -- RET-309 §5: chat context reads --------------------------------------
+
+
+async def test_session_context_query(fake, client):
+    meta = {"type": "comment", "agentSessionMetadata": {"sourceCommentId": "c1"}}
+    fake.on("SessionContext", {"data": {"agentSession": {
+        "context": [{"issueId": "i1"}], "sourceMetadata": meta}}})
+    assert await client.session_context("sess-1") == {
+        "context": [{"issueId": "i1"}], "sourceMetadata": meta}
+    (call,) = fake.gql_calls("SessionContext")
+    assert call.variables == {"id": "sess-1"}
+    assert "agentSession(id: $id) { context sourceMetadata }" in _q(call)
+
+
+async def test_session_context_missing_session_raises(fake, client):
+    fake.on("SessionContext", {"data": {"agentSession": None}})
+    with pytest.raises(LinearError):
+        await client.session_context("sess-x")
+
+
+async def test_issues_brief_query(fake, client):
+    fake.on("IssuesBrief", {"data": {"issues": {"nodes": [
+        {"id": "i1", "identifier": "RET-12", "title": "Fix login", "url": "https://x/RET-12",
+         "state": {"name": "In Progress"}},
+        {"id": "i2", "identifier": "RET-13", "title": None, "url": None, "state": None},
+    ]}}})
+    assert await client.issues_brief(["i1", "i2"]) == {
+        "i1": {"id": "i1", "identifier": "RET-12", "title": "Fix login",
+               "state": "In Progress", "url": "https://x/RET-12"},
+        "i2": {"id": "i2", "identifier": "RET-13", "title": "", "state": "", "url": ""},
+    }
+    (call,) = fake.gql_calls("IssuesBrief")
+    assert call.variables == {"ids": ["i1", "i2"]}
+    assert ("issues(filter: {id: {in: $ids}}, first: 50) "
+            "{ nodes { id identifier title url state { name } } }") in _q(call)
+
+
+async def test_projects_brief_query(fake, client):
+    fake.on("ProjectsBrief", {"data": {"projects": {"nodes": [
+        {"id": "p1", "name": "hermes-linear", "url": "https://x/p",
+         "status": {"name": "Started"}}]}}})
+    assert await client.projects_brief(["p1", "p2"]) == {
+        "p1": {"id": "p1", "name": "hermes-linear", "status": "Started", "url": "https://x/p"}}
+    (call,) = fake.gql_calls("ProjectsBrief")
+    assert call.variables == {"ids": ["p1", "p2"]}
+    assert ("projects(filter: {id: {in: $ids}}, first: 50) "
+            "{ nodes { id name url status { name } } }") in _q(call)
+
+
+async def test_briefs_without_ids_make_no_request(fake, client):
+    assert await client.issues_brief([]) == {}
+    assert await client.projects_brief([]) == {}
+    assert fake.gql_calls() == []

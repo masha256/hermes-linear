@@ -70,6 +70,20 @@ QUERY_ISSUE_SNAPSHOT = """query IssueSnapshot($id: String!) {
   }
 }"""
 
+# Chat context (RET-309 §5): what an issueless chat has attached, and the brief rows of
+# the issues and projects it names.
+QUERY_SESSION_CONTEXT = """query SessionContext($id: String!) {
+  agentSession(id: $id) { context sourceMetadata }
+}"""
+
+QUERY_ISSUES_BRIEF = """query IssuesBrief($ids: [ID!]) {
+  issues(filter: {id: {in: $ids}}, first: 50) { nodes { id identifier title url state { name } } }
+}"""
+
+QUERY_PROJECTS_BRIEF = """query ProjectsBrief($ids: [ID!]) {
+  projects(filter: {id: {in: $ids}}, first: 50) { nodes { id name url status { name } } }
+}"""
+
 # Session presentation (RET-308): what the superpowers session plan is built from.
 QUERY_PRESENTATION = """query PresentationSnapshot($id: String!) {
   issue(id: $id) {
@@ -690,6 +704,35 @@ class LinearClient:
             ],
             "attachments": [a["url"] for a in self._nodes(i.get("attachments")) if a.get("url")],
         }
+
+    async def session_context(self, agent_session_id: str) -> dict:
+        """``{"context", "sourceMetadata"}`` of an agent session, both raw JSON (RET-309 §5)."""
+        data = await self.gql(QUERY_SESSION_CONTEXT, {"id": agent_session_id})
+        s = data.get("agentSession")
+        if not isinstance(s, dict):
+            raise LinearError("session context: no agent session", code="NOT_FOUND")
+        return {"context": s.get("context"), "sourceMetadata": s.get("sourceMetadata")}
+
+    async def issues_brief(self, ids: list[str]) -> dict[str, dict]:
+        """``{id: {id, identifier, title, state, url}}`` of the readable ``ids`` (≤ 50)."""
+        if not ids:
+            return {}
+        data = await self.gql(QUERY_ISSUES_BRIEF, {"ids": list(ids)})
+        return {n["id"]: {"id": n["id"], "identifier": n.get("identifier") or "",
+                          "title": n.get("title") or "",
+                          "state": (n.get("state") or {}).get("name") or "",
+                          "url": n.get("url") or ""}
+                for n in self._nodes(data.get("issues")) if n.get("id")}
+
+    async def projects_brief(self, ids: list[str]) -> dict[str, dict]:
+        """``{id: {id, name, status, url}}`` of the readable project ``ids`` (≤ 50)."""
+        if not ids:
+            return {}
+        data = await self.gql(QUERY_PROJECTS_BRIEF, {"ids": list(ids)})
+        return {n["id"]: {"id": n["id"], "name": n.get("name") or "",
+                          "status": (n.get("status") or {}).get("name") or "",
+                          "url": n.get("url") or ""}
+                for n in self._nodes(data.get("projects")) if n.get("id")}
 
     async def move_to_first_started(self, issue_id: str, team_id: str) -> bool:
         data = await self.gql(QUERY_TEAM_STARTED, {"teamId": team_id})

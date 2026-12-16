@@ -22,7 +22,10 @@ from . import questions, renderer, tool_approval
 from .constants import ACK_TIMEOUT_S
 from .models import AwaitDelegation, ResolveControl, StartTurn
 from .presentation import session_title
-from .router import ACK_TEXT, DEFAULT_AUTHOR, _session_key, message_id, ticket_chat_id, turn_header
+from .router import (
+    ACK_TEXT, DEFAULT_AUTHOR, _session_key, chat_chat_id, chat_header, message_id, ticket_chat_id,
+    turn_header,
+)
 from .settings import Settings
 from .store import ControlRow, Store
 
@@ -356,17 +359,26 @@ class SessionOpener:
                             message_id(sid, d.activity_id))
 
     async def _start_answer_turn(self, d: ResolveControl, body: str) -> bool:
-        """Enqueue the answer turn; False (nothing enqueued) without a session or ticket."""
+        """Enqueue the answer turn; False (nothing enqueued) without a session or ticket.
+        In a chat (no issue, RET-309 ruling R2) it is a chat turn under ``chat:<sid>``."""
         store = self._store()
         assert store is not None
         sid = d.agent_session_id
         session = store.session(sid)
+        author = d.user_name or DEFAULT_AUTHOR
+        if session is not None and session.issue_id is None:
+            await self._enqueue(StartTurn(
+                agent_session_id=sid, activity_id=d.activity_id, issue_id=None,
+                chat_id=chat_chat_id(sid), thread_id=None, user_id=d.actor_id,
+                user_name=author, text=f"{chat_header(sid, author)}\n\n{body}",
+                first_turn=False, ack=ACK_TEXT,
+            ), human=True)
+            return True
         ticket = store.ticket(session.issue_id) if session is not None else None
         if session is None or ticket is None:
             log.warning("linear: answer to %s has no session or ticket; no turn", d.request_id)
             return False
         chat_id, thread_id = _session_key(session, ticket)
-        author = d.user_name or DEFAULT_AUTHOR
         header = turn_header(ticket.identifier or ticket.issue_id, session.root_comment_id, author)
         await self._enqueue(StartTurn(
             agent_session_id=sid, activity_id=d.activity_id, issue_id=ticket.issue_id,

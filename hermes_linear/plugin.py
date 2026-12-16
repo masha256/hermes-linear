@@ -38,7 +38,9 @@ PLATFORM_HINT = (
     "hermes\" (any case, optionally followed by \".\" or \":\") or has that phrase alone on a "
     "line, or when the repo has `.hermes-linear.yaml`. The older \"Manage with hermes-linear\" "
     "counts the same way. A ticket that only mentions Hermes inside a sentence (\"can we build "
-    "with Hermes instead?\") is not the trigger."
+    "with Hermes instead?\") is not the trigger. In a Linear chat with no ticket (turn header "
+    "`[Linear chat …]`) every Linear write asks a human first, and the sync, task-state and "
+    "session-link tools don't apply."
 )
 EMOJI = "📐"
 #: Plugin toolset for the agent tools. Not ``linear``: that name hides the Linear MCP server's

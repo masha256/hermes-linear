@@ -616,6 +616,36 @@ def test_other_session_key_is_not_linear_session(pin_ctx, adapter, sessions):
     assert sessions == []
 
 
+# -- a Linear chat with no ticket (RET-309 spec §6)
+
+CHAT_REFUSAL = {"ok": False, "error": "NOT_LINEAR_SESSION",
+                "message": "This Linear chat has no ticket; this tool works only in a "
+                           "ticket's session."}
+
+
+def test_chat_session_link_refuses(pin_ctx, adapter, sessions):
+    put_turn(adapter, "sk", "chat:s1")  # the chat's own turn is found, still refused
+    pin_ctx(chat=True)
+    assert linear_session_link({"url": PR}) == CHAT_REFUSAL
+    assert sessions == []
+
+
+def test_chat_attach_without_id_refuses(pin_ctx, ws, png):
+    pin_ctx(chat=True)
+    assert linear_attach({"path": str(png), "embed": True}) == CHAT_REFUSAL
+    assert ws.calls == []
+
+
+def test_chat_attach_with_id_asks(pin_ctx, ws, adapter):
+    pin_ctx(chat=True)
+    args = {"id": "RET-2", "url": "https://example.test/doc"}  # in RET-1's tree, still asks
+    out = linear_attach(dict(args))
+    assert out["error"] == "APPROVAL_REQUIRED" and "RET-2" in out["message"], out
+    assert ws.writes() == []
+    assert adapter._store.request("sk", digest("linear_attach", args)).targets == [
+        "uuid-child"]
+
+
 @pytest.mark.parametrize("args", [
     {"url": "ftp://example.com/x"}, {"url": "javascript:alert(1)"}, {"url": ""},
     {"url": "https://"}, {}, {"url": 7}, {"url": PR, "label": 3}, {"url": PR, "label": ""},

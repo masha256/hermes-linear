@@ -455,3 +455,34 @@ def test_foreign_arg_bad_args(pin_ctx, ws, adapter, args):
 @pytest.mark.parametrize("args", [None, "x", [], 5])
 def test_non_dict_args_never_raise(pin_ctx, ws, args):
     assert linear_document(args) == {"ok": False, "error": "BAD_ARGS"}
+
+
+def _owned_documents(adapter) -> int:
+    return adapter._store.conn.execute("SELECT COUNT(*) FROM created_documents").fetchone()[0]
+
+
+def test_chat_document_create_asks_records_nothing(pin_ctx, ws, adapter):
+    """RET-309 spec §6: in a Linear chat every document write asks, and a created document
+    is not recorded as owned, so the next write to it asks again."""
+    pin_ctx(chat=True)
+    _outside(adapter, "deny")  # the off-Linear knob has no effect in a chat
+    args = {"action": "create", "title": "Notes", "content": "c", "issue": "RET-2"}
+    out = linear_document(dict(args))
+    assert out["error"] == "APPROVAL_REQUIRED", out
+    assert "outside a Linear session" not in out["message"]
+    assert ws.writes() == [] and _request(adapter, args).targets == [CHILD]
+    done = _approve_and_rerun(adapter, args)
+    assert done["ok"] is True and done["issue"] == "RET-2", done
+    assert _owned_documents(adapter) == 0
+    upd = {"action": "update", "id": done["document_id"], "content": "d"}
+    assert linear_document(dict(upd))["error"] == "APPROVAL_REQUIRED"
+    assert _request(adapter, upd).targets == [done["document_id"]]
+    # no issue and no project: no session ticket to attach to
+    assert linear_document({"action": "create", "title": "T", "content": "c"}) == {
+        "ok": False, "error": "BAD_ARGS"}
+    # a project document asks as in every session, and is not owned either
+    proj = {"action": "create", "title": "Roadmap", "content": "r", "project": "Hermes"}
+    assert linear_document(dict(proj))["error"] == "APPROVAL_REQUIRED"
+    assert _approve_and_rerun(adapter, proj)["ok"] is True
+    assert _owned_documents(adapter) == 0
+    assert [w[0] for w in ws.writes()] == ["document_create", "document_create"]

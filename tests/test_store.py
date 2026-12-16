@@ -24,7 +24,7 @@ def _item(issue="I1", kind="Issue", field="state", old="a", new="b", at="t0", ac
 
 
 def test_user_version_set(store):
-    assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
 def test_upsert_placeholder_then_fill(store):
@@ -617,7 +617,7 @@ def test_existing_db_gains_table(tmp_path):
         assert cols == {"document_id": "TEXT", "owner_issue_id": "TEXT", "created_at": "TEXT"}
         idx = {r[1] for r in s.conn.execute("PRAGMA index_list(created_documents)")}
         assert "created_documents_owner" in idx
-        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == store_mod.SCHEMA_VERSION == 1
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == store_mod.SCHEMA_VERSION == 2
         s.record_document("T1", "d1")
         assert s.documents_by("T1") == {"d1"}
     finally:
@@ -668,3 +668,83 @@ def test_newest_delegation_session(store):
     store.record_session("D-old", "I1", None, "delegation")  # re-recorded: keeps its age
     row = store.newest_delegation_session("I1")
     assert row is not None and row.agent_session_id == "D-new" and row.kind == "delegation"
+
+
+# -- chat sessions with no issue (RET-309 §3) --------------------------------
+
+# The v1 ``sessions`` DDL, verbatim from ``git show db6e2f0:hermes_linear/store.py``.
+_V1_SESSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS sessions (
+    agent_session_id TEXT PRIMARY KEY,
+    issue_id         TEXT NOT NULL,
+    root_comment_id  TEXT,
+    kind             TEXT NOT NULL
+                     CHECK (kind IN ('delegation', 'mention', 'comment', 'plugin')),
+    plugin_created   INTEGER NOT NULL DEFAULT 0,
+    created_at       REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_root ON sessions(root_comment_id);
+"""
+
+_V1_ROWS = [
+    ("S-del", "I1", None, "delegation", 0, 1.5),
+    ("S-men", "I1", "c1", "mention", 0, 2.5),
+    ("S-com", "I2", "c2", "comment", 0, 3.5),
+    ("S-plu", "I2", None, "plugin", 0, 4.5),
+    ("S-own", "I3", "c3", "delegation", 1, 5.5),
+]
+
+
+def _session_rows(conn) -> list[tuple]:
+    return conn.execute("SELECT * FROM sessions ORDER BY rowid").fetchall()
+
+
+def test_migration_v1_to_v2_keeps_rows(tmp_path):
+    import sqlite3
+    path = tmp_path / "v1.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(_V1_SESSIONS_DDL)
+    conn.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)", _V1_ROWS)
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):  # v1 refuses a NULL issue
+        conn.execute("INSERT INTO sessions VALUES ('x', NULL, NULL, 'mention', 0, 0)")
+    conn.close()
+
+    s = Store.open(path)
+    try:
+        assert _session_rows(s.conn) == _V1_ROWS
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        idx = {r[1] for r in s.conn.execute("PRAGMA index_list(sessions)")}
+        assert "sessions_root" in idx
+        assert s.session_by_root_comment("c3").agent_session_id == "S-own"
+        assert s.session("S-own").plugin_created is True
+        s.record_session("C1", None, None, "chat")
+        assert s.session("C1").issue_id is None and s.session("C1").kind == "chat"
+    finally:
+        s.close()
+
+    s = Store.open(path)  # second open: migration does not run again
+    try:
+        assert _session_rows(s.conn)[:len(_V1_ROWS)] == _V1_ROWS
+        assert s.session("C1").issue_id is None
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    finally:
+        s.close()
+
+
+def test_record_session_null_issue_only_for_chat(store):
+    store.record_session("s1", None, None, "chat")
+    assert store.session("s1").issue_id is None
+    with pytest.raises(ValueError):
+        store.record_session("s2", None, None, "mention")
+    assert store.session("s2") is None
+
+
+def test_chat_context_round_trip(store):
+    assert store.chat_context_shown("s1") == set()
+    store.mark_chat_context("s1", ["issue:a", "raw:x"])
+    assert store.chat_context_shown("s1") == {"issue:a", "raw:x"}
+    store.mark_chat_context("s1", ["issue:a"])  # already shown: no-op
+    assert store.chat_context_shown("s1") == {"issue:a", "raw:x"}
+    assert store.chat_context_shown("s2") == set()

@@ -579,12 +579,8 @@ class Outbound:
         ones. Called only after a successful post (a failed one leaves them standing). Their
         rows are dropped and their ``Blocked`` removed; the new question adds it again if it
         goes pending (final review 3)."""
-        store = self.a._store
-        session = store.session(sid) if store is not None else None
-        if session is None:
-            return
-        rows = [r for r in store.controls_for_issue(session.issue_id)
-                if r.agent_session_id == sid and r.state == "pending" and r.request_id != rid]
+        rows = [r for r in self.a._session_controls(sid)
+                if r.state == "pending" and r.request_id != rid]
         for row in rows:
             for pending in self.elicited.values():
                 pending.pop(row.request_id, None)
@@ -702,7 +698,9 @@ class Outbound:
             return True
         store = self.a._store
         session = store.session(row.agent_session_id) if store is not None else None
-        ticket = store.ticket(session.issue_id) if session is not None else None
+        if store is None or session is None or session.issue_id is None:  # or a chat (RET-309)
+            return False
+        ticket = store.ticket(session.issue_id)
         if ticket is None:
             return False
         # The generation the session's chat id carries now (a mention thread's: none, 0).
@@ -842,11 +840,12 @@ class Outbound:
         """Mark ``t.sid`` as a superpowers session, then ``rebuild_plan(t)``: what a sync
         tool does to the turn's session (RET-308 §1.1, Ruling R6; a PR attach never marks,
         Ruling R16). Synchronous, on the loop. Never raises: any error is one WARNING with
-        the sid and exception type. No stored session row: nothing is marked or rebuilt."""
+        the sid and exception type. No stored session row, or a chat (no issue, RET-309):
+        nothing is marked or rebuilt."""
         try:
             store = self.a._store
             session = store.session(t.sid) if store is not None else None
-            if store is None or session is None:
+            if store is None or session is None or session.issue_id is None:
                 return
             store.mark_superpowers(t.sid, session.issue_id)
         except Exception as exc:  # noqa: BLE001
@@ -860,11 +859,12 @@ class Outbound:
         session (a sync from an @mention thread also updates the build's own checklist),
         each only if it is already a superpowers session: an ordinary session keeps its
         todo plan (Ruling R16; a PR attach calls this directly). Synchronous, on the loop.
-        Never raises: any error is one WARNING with the sid and exception type."""
+        Never raises: any error is one WARNING with the sid and exception type. A chat (no
+        issue, RET-309) has no ticket plan: nothing is queued."""
         try:
             store = self.a._store
             session = store.session(t.sid) if store is not None else None
-            if store is None or session is None:
+            if store is None or session is None or session.issue_id is None:
                 return
             plans = self.a.plans
             if store.is_superpowers(t.sid):

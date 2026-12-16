@@ -140,6 +140,23 @@ def test_outside_message_first_line_and_digest_last():
     assert inside.splitlines()[0] == "Approve `linear_comment` outside this session's tickets?"
 
 
+def test_chat_message_first_line_rest_unchanged():
+    """RET-309: a Linear chat has no tickets, so its first line names the chat; the target,
+    argument and digest lines are the same as a ticket session's."""
+    target = [{"id": "u", "identifier": "RET-2", "title": "t"}]
+    chat = approval_message("linear_comment", target, {"id": "RET-2"}, "0123456789abcdef",
+                            chat=True)
+    ticket = approval_message("linear_comment", target, {"id": "RET-2"}, "0123456789abcdef")
+    assert chat.splitlines()[0] == "Approve `linear_comment` from this Linear chat?"
+    assert chat.splitlines()[1:] == ticket.splitlines()[1:]
+    assert chat.splitlines()[-1] == "digest: 0123456789abcdef"
+    assert parse_rule(CMD, chat) == ("linear_comment", "0123456789abcdef")
+    assert ticket.splitlines()[0] == "Approve `linear_comment` outside this session's tickets?"
+    outside = approval_message("linear_comment", target, {"id": "RET-2"}, "0123456789abcdef",
+                               outside=True)
+    assert outside.splitlines()[0] == "Approve `linear_comment` from outside a Linear session?"
+
+
 def test_required_text_outside_verbatim():
     assert REQUIRED_TEXT_OUTSIDE == (
         "Not run: writing to Linear from outside a Linear session needs a human's approval "

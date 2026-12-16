@@ -153,7 +153,7 @@ async def _create(ctx: agent_tools.ToolContext, a: dict) -> dict:
         shown = {"project": row.get("name")}
         existing = await ctx.client.documents_on(project_id=row["id"])
     else:
-        if a["issue"] is None and ctx.outside:
+        if a["issue"] is None and agent_tools._treeless(ctx):
             raise _Refusal("BAD_ARGS")  # no session ticket to attach to
         issue = await agent_tools._writable(ctx, a["issue"] or ctx.session_issue_id or "")
         target = {"issue_id": issue["id"], "project_id": None}
@@ -166,7 +166,7 @@ async def _create(ctx: agent_tools.ToolContext, a: dict) -> dict:
     agent_tools._check_gate(ctx)
     made = await ctx.client.document_create(a["title"], a["content"], **target)
     store = _store(ctx)
-    if ctx.session_issue_id and not ctx.outside and store is not None:
+    if ctx.session_issue_id and not agent_tools._treeless(ctx) and store is not None:
         store.record_document(ctx.session_issue_id, made["id"])
     return {"ok": True, "document_id": made["id"], "url": made.get("url"), **shown}
 
@@ -187,11 +187,13 @@ async def _in_scope(ctx: agent_tools.ToolContext, doc: dict) -> bool:
 
 
 async def _update(ctx: agent_tools.ToolContext, a: dict) -> dict:
-    if not ctx.outside and (not ctx.is_linear or not ctx.session_issue_id):
+    treeless = agent_tools._treeless(ctx)
+    if not treeless and (not ctx.is_linear or not ctx.session_issue_id):
         raise _Refusal("NOT_LINEAR_SESSION")
     doc = await _document(ctx, a["id"])
-    # Outside a Linear session nothing is in scope: every update is a target (spec §2.3).
-    if ctx.outside or not await _in_scope(ctx, doc):
+    # With no tree (outside a Linear session, or a Linear chat) nothing is in scope: every
+    # update is a target (spec §2.3; RET-309 spec §6).
+    if treeless or not await _in_scope(ctx, doc):
         _document_target(ctx, doc)
     agent_tools._check_gate(ctx)
     out = await ctx.client.document_update(doc["id"], a["fields"])

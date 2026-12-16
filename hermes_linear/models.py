@@ -36,7 +36,7 @@ class StartTurn:
 
     agent_session_id: str
     activity_id: str
-    issue_id: str
+    issue_id: str | None  # RET-309: None for a chat (an agent session with no issue)
     chat_id: str
     thread_id: str | None
     user_id: str

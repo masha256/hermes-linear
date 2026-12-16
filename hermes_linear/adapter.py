@@ -38,7 +38,7 @@ from .outbound import Outbound, media_text
 from .presentation import PlanRebuilder, add_pr_link
 from .models import (AddContext, AwaitDelegation, Fatal, Ignore, Interrupt, LinkPR, Refuse,
                      Reply, ResolveControl, SetMode, SetTitle, StartTurn)
-from .router import RouterContext, route
+from .router import CHAT_PREFIX, RouterContext, chat_issue, route
 from .sessions_open import SessionOpener, write_session_title
 from .settings import (
     GLOBAL_ALLOWLIST_WARNING, Settings, SettingsError, load_scoped_settings, only_global_allowlist,
@@ -116,6 +116,7 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             build_source=lambda **kw: self.build_source(**kw), spawn=self._spawn,
             store=lambda: self._store, post_ack=self._post_ack, post_response=self._post_response,
             snapshot=lambda i: self.opener.snapshot(i),
+            linear=lambda: self._client,
             auto_start=lambda d, snap: self.opener.maybe_auto_start(d, snap),
             session_key_of=self._base_session_key, base_owns=self._base_owns,
             base_busy=lambda sk: sk in getattr(self, "_active_sessions", {}),
@@ -363,7 +364,10 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._mark_disconnected()
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
-        issue_id = str(chat_id).split(":", 1)[0]
+        issue_id = chat_issue(chat_id)
+        if issue_id is None:  # RET-309: a chat (agent session with no issue)
+            sid = str(chat_id or "")[len(CHAT_PREFIX):]
+            return {"name": f"Linear chat {sid[:8]}", "type": "dm", "chat_id": chat_id}
         ticket = self._store.ticket(issue_id) if self._store is not None else None
         ident = (ticket.identifier if ticket else None) or issue_id
         return {"name": f"Linear {ident}", "type": "dm", "chat_id": chat_id}
@@ -568,7 +572,7 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         bounded, never raises) and, only if that session is already a superpowers session,
         rebuild its plan. The webhook never marks a session. No delegation session: no-op."""
         store = self._store
-        if store is None:
+        if store is None or d.issue_id is None:  # RET-309: no ticket, no PR link
             return
         sid: str | None = None
         try:
@@ -591,24 +595,30 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     def _session_controls(self, agent_session_id: str) -> list:
         store = self._store
         session = store.session(agent_session_id) if store is not None else None
-        if session is None:
+        if store is None or session is None:
             return []
+        if session.issue_id is None:  # RET-309: a chat has no ticket to fan out over
+            return store.controls_for_session(agent_session_id)
         return [r for r in store.controls_for_issue(session.issue_id)
                 if r.agent_session_id == agent_session_id]
 
     # ------------------------------------------------------------ turn engine glue
 
     async def _enqueue_turn(self, d: StartTurn, *, human: bool = False) -> asyncio.Task:
-        self.opener.cancel_delegation_timer(d.issue_id)
+        if d.issue_id is not None:  # RET-309: a chat has no delegation timer
+            self.opener.cancel_delegation_timer(d.issue_id)
         self.outbound.quiet_stop.pop(d.agent_session_id, None)  # R21: a new turn is answered
         task = self.turns.enqueue(d, human=human)
         self._restore_plan(d.agent_session_id, d.issue_id)
         return task
 
-    def _restore_plan(self, sid: str, issue_id: str) -> None:
+    def _restore_plan(self, sid: str, issue_id: str | None) -> None:
         """Linear clears a session's plan when a human prompts it (live test, RET-321), so
         a superpowers session's checklist is rebuilt at the start of every turn, on the
-        session's write queue. Never fails the turn."""
+        session's write queue. Never fails the turn. A chat (``issue_id`` None, RET-309)
+        keeps its todo plan: the superpowers plan comes from a ticket."""
+        if issue_id is None:
+            return
         store = self._store
         try:
             if store is not None and store.is_superpowers(sid):

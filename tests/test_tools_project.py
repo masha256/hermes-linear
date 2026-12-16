@@ -728,3 +728,23 @@ def test_null_foreign_arg_counts_as_absent(pin_ctx, ws):
 @pytest.mark.parametrize("args", [None, [], "get", 3])
 def test_non_dict_args_never_raise(pin_ctx, ws, args):
     assert linear_project(args) == {"ok": False, "error": "BAD_ARGS"}
+
+
+def test_chat_project_default_needs_arg(pin_ctx, ws, adapter):
+    """RET-309 spec §6: a Linear chat has no session ticket, so a write with no
+    ``project`` takes ``default_project`` as outside a session, and asks."""
+    pin_ctx(chat=True)
+    args = {"action": "post_update", "body": "from a chat"}
+    out = linear_project(dict(args))
+    assert out["ok"] is False and out["error"] == "PROJECT_NOT_FOUND", out
+    assert out["candidates"] == [{"id": PID, "name": "Hermes"}]
+    assert _calls(ws, "issue_get") == [] and ws.writes() == [] and _requests(adapter) == 0
+    ws.add_project("proj-2", "Orion")
+    _settings(adapter, default_project="Orion", outside_session_writes="deny")
+    out = linear_project(dict(args))
+    assert out["error"] == "APPROVAL_REQUIRED", out  # the off-Linear knob doesn't apply
+    assert "outside a Linear session" not in out["message"]
+    assert _request(adapter, args).targets == ["proj-2"]
+    out = _approve_and_rerun(adapter, args)
+    assert out["ok"] is True, out
+    assert [c[0] for c in ws.writes()] == ["project_update_create"]

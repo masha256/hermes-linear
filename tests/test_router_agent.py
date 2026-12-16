@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import json
+import logging
 
 import pytest
 
@@ -13,6 +15,7 @@ from hermes_linear.models import (
     AwaitDelegation,
     Ignore,
     Interrupt,
+    LinkPR,
     Refuse,
     Reply,
     ResolveControl,
@@ -21,7 +24,11 @@ from hermes_linear.models import (
     StartTurn,
 )
 from hermes_linear.router import (
+    CHAT_PREFIX,
     RouterContext,
+    chat_chat_id,
+    chat_header,
+    chat_issue,
     task_ticket_text,
     message_id,
     route,
@@ -695,3 +702,258 @@ async def test_created_without_issue_title_no_set_title(ctx, store, title):
         ev["agentSession"]["issue"]["title"] = title
     out = await route(ev, ctx)
     assert _turns(out) and _titles(out) == []
+
+
+# ------------------------------------------- RET-309: agent sessions with no issue (chats)
+
+
+C_SID = "abcdef12-0000-4000-8000-0000000000c1"
+C_PROMPT = "hello from the Workbench chat"
+
+
+def _chat(src: dict, *, sid: str = C_SID) -> dict:
+    """``src`` as an issueless (chat) event: no ``issue``/``issueId``, author Mike."""
+    ev = copy.deepcopy(src)
+    s = ev["agentSession"]
+    s.pop("issueId", None)
+    s.pop("issue", None)
+    s["id"] = sid
+    s["sourceMetadata"] = None
+    s["creator"]["name"] = "Mike"
+    if isinstance(s.get("comment"), dict):
+        s["comment"].pop("issueId", None)
+    ev["agentActivity"]["agentSessionId"] = sid
+    ev["agentActivity"]["user"]["name"] = "Mike"
+    return ev
+
+
+def _chat_created(**kw) -> dict:
+    ev = _chat(MENTION, **kw)
+    ev["promptContext"] = C_PROMPT
+    return ev
+
+
+def _chat_prompted(body: str = "a follow-up", **kw) -> dict:
+    ev = _chat(PROMPTED, **kw)
+    ev["agentActivity"]["content"]["body"] = body
+    return ev
+
+
+def _ticket_count(store) -> int:
+    return store._one("SELECT COUNT(*) AS n FROM tickets")["n"]
+
+
+def test_chat_issue_helper():
+    assert chat_issue("chat:abc") is None
+    assert chat_issue("i1:2") == "i1"
+    assert chat_issue("i1") == "i1"
+    assert chat_issue(None) is None
+    assert chat_issue("") is None
+    assert chat_chat_id("abc") == "chat:abc" == CHAT_PREFIX + "abc"
+    assert chat_header("abc", "Mike") == "[Linear chat · session abc · Mike]"
+
+
+async def test_chat_created_starts_turn(ctx, store):
+    ev = _chat_created()
+    out = await route(ev, ctx)
+    assert [type(d) for d in out] == [StartTurn]
+    (turn,) = out
+    assert turn.issue_id is None
+    assert turn.chat_id == f"chat:{C_SID}"
+    assert turn.thread_id is None
+    assert turn.first_turn is True
+    assert turn.agent_session_id == C_SID
+    assert turn.activity_id == ev["agentActivity"]["id"]
+    assert turn.user_id == ev["agentSession"]["creatorId"]
+    assert turn.user_name == "Mike"
+    assert turn.text == f"[Linear chat · session {C_SID} · Mike]\n\n{C_PROMPT}"
+    row = store.session(C_SID)
+    assert row.kind == "chat" and row.issue_id is None
+    assert _ticket_count(store) == 0
+
+
+async def test_chat_created_without_prompt_context_uses_activity_body(ctx):
+    header = f"[Linear chat · session {C_SID} · Mike]\n\n"
+    ev = _chat_created()
+    del ev["promptContext"]
+    (turn,) = await route(ev, ctx)
+    assert turn.text == header + ev["agentActivity"]["content"]["body"]
+
+    ev = _chat_created(sid="chat-2")
+    ev["promptContext"] = ""
+    ev["agentActivity"]["content"]["body"] = ""
+    ev["agentSession"]["comment"]["body"] = "the comment body"
+    (turn,) = await route(ev, ctx)
+    assert turn.text == "[Linear chat · session chat-2 · Mike]\n\nthe comment body"
+
+    ev = _chat_created(sid="chat-3")
+    ev["promptContext"] = None
+    del ev["agentActivity"]["content"]
+    ev["agentSession"]["comment"] = None
+    (turn,) = await route(ev, ctx)
+    assert turn.text == "[Linear chat · session chat-3 · Mike]\n\n"
+
+
+async def test_chat_prompted_starts_turn(ctx, store):
+    await route(_chat_created(), ctx)
+    ev = _chat_prompted("what about RET-12?")
+    out = await route(ev, ctx)
+    assert [type(d) for d in out] == [StartTurn]
+    (turn,) = out
+    assert (turn.issue_id, turn.chat_id, turn.thread_id) == (None, f"chat:{C_SID}", None)
+    assert turn.first_turn is False
+    assert turn.user_id == ev["agentActivity"]["userId"]
+    assert turn.text == f"[Linear chat · session {C_SID} · Mike]\n\nwhat about RET-12?"
+    assert store.session(C_SID).kind == "chat"
+
+
+async def test_prompted_unknown_chat_routes_as_chat(ctx, store):
+    assert store.session(C_SID) is None
+    out = await route(_chat_prompted("what about RET-12?"), ctx)
+    (turn,) = out
+    assert (turn.issue_id, turn.chat_id, turn.thread_id) == (None, f"chat:{C_SID}", None)
+    assert turn.first_turn is False
+    assert turn.text == f"[Linear chat · session {C_SID} · Mike]\n\nwhat about RET-12?"
+    row = store.session(C_SID)
+    assert row.kind == "chat" and row.issue_id is None
+    assert _ticket_count(store) == 0
+
+
+async def test_chat_refused_actor(store):
+    ctx = RouterContext(store=store, app_user_id=APP, allowed=_no)
+    assert await route(_chat_created(), ctx) == [Refuse(C_SID, REFUSAL_TEXT)]
+    assert await route(_chat_prompted(), ctx) == [Refuse(C_SID, REFUSAL_TEXT)]
+    ev = _chat_created(sid="no-actor")
+    del ev["agentSession"]["creatorId"]
+    del ev["agentSession"]["creator"]["id"]
+    ctx_yes = RouterContext(store=store, app_user_id=APP, allowed=_yes)
+    assert await route(ev, ctx_yes) == [Refuse("no-actor", REFUSAL_TEXT)]
+
+
+async def test_chat_stop_and_dismissal(ctx):
+    await route(_chat_created(), ctx)
+    ev = _chat_prompted("")
+    ev["agentActivity"]["signal"] = "stop"
+    assert await route(ev, ctx) == [Interrupt(C_SID)]
+    ev = _chat_prompted("more")
+    ev["agentSession"]["dismissedAt"] = "2026-12-15T10:00:00Z"
+    assert await route(ev, ctx) == [Interrupt(C_SID)]
+
+
+async def test_chat_select_answer(ctx, store):
+    await route(_chat_created(), ctx)
+    store.put_control("req-1", "approval", C_SID, 1, ["Allow once", "Deny"])
+    ev = _chat_prompted("Allow once")
+    assert await route(ev, ctx) == [
+        ResolveControl(
+            agent_session_id=C_SID,
+            request_id="req-1",
+            kind="approval",
+            actor_id=ev["agentActivity"]["userId"],
+            answer="Allow once",
+            state="live",
+            user_name="Mike",
+            activity_id=ev["agentActivity"]["id"],
+        )
+    ]
+
+
+async def test_chat_no_ticket_side_effects(store):
+    seen: list = []
+
+    async def parent(issue_id, title):
+        seen.append(issue_id)
+        return "RET-1"
+
+    ctx = RouterContext(store=store, app_user_id=APP, allowed=_yes, task_parent=parent)
+    outs = [await route(_chat_created(), ctx), await route(_chat_prompted(), ctx),
+            await route(_chat_prompted(sid="other"), ctx)]
+    banned = (SetMode, SetTitle, AwaitDelegation, LinkPR, Reply)
+    assert all(not isinstance(d, banned) for out in outs for d in out)
+    assert all([type(d) for d in out] == [StartTurn] for out in outs)
+    assert seen == []  # RET-107 task-ticket check never runs for a chat
+    assert _ticket_count(store) == 0
+
+
+async def test_chat_created_logs_payload_info(ctx, caplog):
+    ev = _chat_created()
+    ev["promptContext"] = "x" * 30_000
+    with caplog.at_level(logging.INFO, logger="hermes_linear.router"):
+        await route(ev, ctx)
+    recs = [r for r in caplog.records
+            if f"chat session {C_SID} created (no issue)" in r.getMessage()]
+    assert len(recs) == 1 and recs[0].levelno == logging.INFO
+    msg = recs[0].getMessage()
+    assert msg.startswith(f"linear: chat session {C_SID} created (no issue); payload=")
+    payload = msg.split("payload=", 1)[1]
+    assert len(payload) == 20_000
+    assert payload == json.dumps(ev, default=str)[:20_000]
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="hermes_linear.router"):
+        await route(_chat_prompted(), ctx)  # prompted: no payload line
+    assert not [r for r in caplog.records if "created (no issue)" in r.getMessage()]
+
+
+async def test_chat_refused_created_still_logs_payload(store, caplog):
+    # Ruling R3: the created payload is logged before the actor check.
+    ctx = RouterContext(store=store, app_user_id=APP, allowed=_no)
+    ev = _chat_created()
+    with caplog.at_level(logging.INFO, logger="hermes_linear.router"):
+        out = await route(ev, ctx)
+    assert out == [Refuse(C_SID, REFUSAL_TEXT)]
+    recs = [r for r in caplog.records
+            if f"chat session {C_SID} created (no issue)" in r.getMessage()]
+    assert len(recs) == 1 and recs[0].levelno == logging.INFO
+    assert recs[0].getMessage().split("payload=", 1)[1] == json.dumps(ev, default=str)
+
+
+async def test_issueless_prompted_on_delegation_row_keeps_ticket(ctx, store):
+    # Ruling R4: a stored ticket session is not a chat; its row is never rewritten.
+    await route(copy.deepcopy(DELEGATION), ctx)
+    before = store.ticket(D_ISSUE)
+    out = await route(_chat_prompted("still on it?", sid=D_SID), ctx)
+    (turn,) = _turns(out)
+    assert all(not isinstance(d, Refuse) for d in out)
+    assert turn.issue_id == D_ISSUE
+    # The router never applies SetMode itself; the key uses max(generation, 1).
+    gen = max(before.generation, 1)
+    assert (turn.chat_id, turn.thread_id) == (ticket_chat_id(D_ISSUE, gen), None)
+    assert not turn.chat_id.startswith(CHAT_PREFIX)
+    assert turn.text.startswith(f"[Linear {before.identifier} · thread ")
+    assert turn.text.endswith("\n\nstill on it?")
+    row = store.session(D_SID)
+    assert (row.kind, row.issue_id) == ("delegation", D_ISSUE)
+    after = store.ticket(D_ISSUE)
+    assert (after.identifier, after.team_id) == (before.identifier, before.team_id)
+    assert _ticket_count(store) == 1
+
+
+async def test_issueless_prompted_on_mention_row_keeps_ticket(ctx, store):
+    await route(copy.deepcopy(MENTION), ctx)
+    before = store.ticket(M_ISSUE)
+    out = await route(_chat_prompted("and this?", sid=M_SID), ctx)
+    (turn,) = _turns(out)
+    assert turn.issue_id == M_ISSUE
+    assert (turn.chat_id, turn.thread_id) == (M_ISSUE, M_SID)
+    assert turn.text.startswith(f"[Linear {before.identifier} · thread ")
+    row = store.session(M_SID)
+    assert (row.kind, row.issue_id) == ("mention", M_ISSUE)
+    after = store.ticket(M_ISSUE)
+    assert (after.identifier, after.team_id) == (before.identifier, before.team_id)
+
+
+async def test_no_session_id_warns(ctx, caplog):
+    ev = _chat_created()
+    del ev["agentSession"]["id"]
+    del ev["agentActivity"]["agentSessionId"]
+    with caplog.at_level(logging.DEBUG, logger="hermes_linear.router"):
+        out = await route(ev, ctx)
+    assert len(out) == 1 and isinstance(out[0], Ignore)
+    warns = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warns) == 1
+    msg = warns[0].getMessage()
+    assert "'created'" in msg
+    assert "creatorId" in msg and "content" in msg  # key names of both objects
+    for value in (C_PROMPT, ev["agentSession"]["creatorId"], "Mike",
+                  ev["agentActivity"]["content"]["body"], ev["agentActivity"]["id"]):
+        assert value not in msg

@@ -22,6 +22,7 @@ exempt from the allowlist; denied humans are dropped.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -29,7 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .access import REFUSAL_TEXT
-from .constants import DELEGATION_WAIT_S, DESCRIPTION_SNIPPET
+from .constants import DELEGATION_WAIT_S, DESCRIPTION_SNIPPET, PAYLOAD_LOG_CAP
 from .models import (
     AddContext,
     AwaitDelegation,
@@ -96,6 +97,29 @@ def turn_header(identifier: str, root_comment_id: str | None, author: str) -> st
 
 def message_id(agent_session_id: str, activity_id: str) -> str:
     return f"{agent_session_id}:{activity_id}"
+
+
+# RET-309: an agent session with no issue (a Workbench chat) runs under ``chat:<sid>``.
+CHAT_PREFIX = "chat:"
+
+
+def chat_chat_id(sid: str) -> str:
+    return f"{CHAT_PREFIX}{sid}"
+
+
+def chat_issue(chat_id: object) -> str | None:
+    """The Linear issue id of a Hermes chat id: ``None`` for a ``chat:`` key or no input,
+    else the part before the first ``:`` (``<issue>`` or ``<issue>:<generation>``)."""
+    if not chat_id:
+        return None
+    key = str(chat_id)
+    if key.startswith(CHAT_PREFIX):
+        return None
+    return key.split(":", 1)[0]
+
+
+def chat_header(sid: str, author: str) -> str:
+    return f"[Linear chat · session {sid} · {author}]"
 
 
 # ------------------------------------------------------------- dispatcher
@@ -198,10 +222,22 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
     store = ctx.store
     issue = _d(session.get("issue"))
     issue_id = session.get("issueId") or issue.get("id")
-    if not sid or not issue_id:
-        return [Ignore("agent session event without session or issue")]
-    root_comment_id = session.get("commentId") or _d(session.get("comment")).get("id")
+    if not sid:
+        # RET-309 §1: never silent. Key names only, never values.
+        log.warning("linear: agent session event %r without a session id (agentSession keys "
+                    "%s, agentActivity keys %s); ignored",
+                    action, sorted(session), sorted(activity))
+        return [Ignore("agent session event without session")]
     is_mention = _d(session.get("sourceMetadata")).get("type") == "comment"
+    if not issue_id:
+        # Ruling R4: a session the store holds with an issue is a ticket session, not a
+        # chat. It takes the ticket path with the stored issue; its row keeps its kind.
+        known = store.session(sid)
+        if known is None or known.issue_id is None:
+            return await _chat_event(event, ctx, sid, session, activity)
+        issue_id = known.issue_id
+        is_mention = known.kind == "mention"
+    root_comment_id = session.get("commentId") or _d(session.get("comment")).get("id")
 
     if action == "created":
         own = _plugin_created_row(store, sid, root_comment_id)
@@ -225,15 +261,7 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
         team_id=issue.get("teamId") or _d(issue.get("team")).get("id"),
     )
 
-    user = _d(activity.get("user"))
-    if action == "created":
-        creator = _d(session.get("creator"))
-        actor = session.get("creatorId") or creator.get("id")
-        author = creator.get("name") or user.get("name")
-    else:
-        actor = activity.get("userId") or user.get("id")
-        author = user.get("name")
-    author = author or DEFAULT_AUTHOR
+    actor, author = _actor_and_author(action, session, activity)
     if not actor or not await ctx.allowed(actor):
         return [Refuse(sid, REFUSAL_TEXT)]
 
@@ -293,6 +321,64 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
             return [Reply(sid, issue_id, task_ticket_text(parent))]
     chat_id, thread_id = _session_key(row, ticket)
     return [turn(chat_id, thread_id, body, False)]
+
+
+def _actor_and_author(action: Any, session: dict, activity: dict) -> tuple[Any, str]:
+    """The acting user id and display name: the creator on ``created``, else the activity's
+    user. The name falls back to ``DEFAULT_AUTHOR``."""
+    user = _d(activity.get("user"))
+    if action == "created":
+        creator = _d(session.get("creator"))
+        actor = session.get("creatorId") or creator.get("id")
+        author = creator.get("name") or user.get("name")
+    else:
+        actor = activity.get("userId") or user.get("id")
+        author = user.get("name")
+    return actor, author or DEFAULT_AUTHOR
+
+
+async def _chat_event(event: dict, ctx: RouterContext, sid: str, session: dict,
+                      activity: dict) -> list[Decision]:
+    """RET-309 §1: an agent session with no issue (a Workbench chat), ``created`` or
+    ``prompted`` (also for a chat the store has never seen). It runs under ``chat:<sid>``
+    with no thread, and never touches a ticket: no placeholder, ``SetMode``, ``SetTitle``,
+    task-ticket check, ``AwaitDelegation`` or ``LinkPR``."""
+    action = event.get("action")
+    root_comment_id = session.get("commentId") or _d(session.get("comment")).get("id")
+    ctx.store.record_session(sid, None, root_comment_id, "chat")
+    if action == "created":
+        # Chats are rare and their shape is unknown: every created payload is logged
+        # (capped), before the actor check so a refused chat is logged too (ruling R3).
+        log.info("linear: chat session %s created (no issue); payload=%s",
+                 sid, json.dumps(event, default=str)[:PAYLOAD_LOG_CAP])
+    actor, author = _actor_and_author(action, session, activity)
+    if not actor or not await ctx.allowed(actor):
+        return [Refuse(sid, REFUSAL_TEXT)]
+
+    body = _d(activity.get("content")).get("body") or ""
+    if action == "created":
+        body = (event.get("promptContext") or body
+                or _d(session.get("comment")).get("body") or "")
+    else:
+        if activity.get("signal") == "stop":
+            return [Interrupt(sid)]
+        control = ctx.store.control_for_session(sid)
+        if control is not None:
+            return [ResolveControl(sid, control.request_id, control.kind, actor, body,
+                                   state=control.state, user_name=author,
+                                   activity_id=activity.get("id") or "")]
+    return [StartTurn(
+        agent_session_id=sid,
+        activity_id=activity.get("id") or "",
+        issue_id=None,
+        chat_id=chat_chat_id(sid),
+        thread_id=None,
+        user_id=actor,
+        user_name=author,
+        text=f"{chat_header(sid, author)}\n\n{body}",
+        first_turn=action == "created",
+        ack=ACK_TEXT,
+    )]
 
 
 # ------------------------------------------------------ data-change shared
