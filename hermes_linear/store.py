@@ -659,15 +659,15 @@ class Store:
         count = self._pending_count(issue_id)
         if count <= MAX_PENDING_ITEMS:
             return
-        # 1) Collapse duplicate (kind, field, project) groups, oldest group first,
-        #    into one row: earliest ``old``, latest ``new``/actor/at, latest position.
-        #    Keeping the group's MAX id is load-bearing for consume watermarks:
-        #    see ``pending_context_batch``.
+        # 1) Collapse duplicate (kind, field, project, document) groups, oldest
+        #    group first, into one row: earliest ``old``, latest ``new``/actor/at,
+        #    latest position. Keeping the group's MAX id is load-bearing for
+        #    consume watermarks: see ``pending_context_batch``.
         groups = self._all(
-            "SELECT kind, field, project, MIN(id) AS first_id, MAX(id) AS last_id, "
+            "SELECT kind, field, project, document, MIN(id) AS first_id, MAX(id) AS last_id, "
             "COUNT(*) AS n FROM pending_context "
             "WHERE issue_id = ? AND consumed_by IS NULL "
-            "GROUP BY kind, field, project HAVING n > 1 ORDER BY first_id",
+            "GROUP BY kind, field, project, document HAVING n > 1 ORDER BY first_id",
             (issue_id,),
         )
         for g in groups:
@@ -681,8 +681,8 @@ class Store:
             )
             self.conn.execute(
                 "DELETE FROM pending_context WHERE issue_id = ? AND consumed_by IS NULL "
-                "AND kind = ? AND field = ? AND project IS ? AND id <> ?",
-                (issue_id, g["kind"], g["field"], g["project"], g["last_id"]),
+                "AND kind = ? AND field = ? AND project IS ? AND document IS ? AND id <> ?",
+                (issue_id, g["kind"], g["field"], g["project"], g["document"], g["last_id"]),
             )
             count -= g["n"] - 1
         # 2) Still over: drop the oldest.

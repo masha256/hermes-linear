@@ -106,6 +106,22 @@ def test_pending_cap_deletes_oldest_when_no_merge(store):
     assert pending[-1].field == "f249"
 
 
+def test_pending_cap_keeps_documents_apart(store):
+    docs = {"A": "refA", "B": "refB"}
+    titles = ["A", "B"] * ((MAX_PENDING_ITEMS + 50) // 2)  # interleaved A, B, A, B...
+    items = [
+        ContextItem(issue_id="I1", kind="document", field="edited", old=None, new=None,
+                    actor="u", at=f"t{i:04d}", document=title, ref=docs[title])
+        for i, title in enumerate(titles)
+    ]
+    store.add_context(items)
+    pending = store.pending_context("I1")
+    assert len(pending) <= MAX_PENDING_ITEMS
+    assert {p.document for p in pending} == {"A", "B"}
+    for p in pending:
+        assert p.ref == docs[p.document]
+
+
 def test_pending_cap_per_ticket(store):
     store.add_context([_item(issue="I2")])
     store.add_context([_item(field=f"f{i}") for i in range(250)])
