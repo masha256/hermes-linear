@@ -15,8 +15,8 @@ import logging
 import pytest
 
 from test_adapter_inbound import (
-    APP, D_ISSUE, D_SID, DELEGATION, HUMAN, ISSUE_DELEGATED, M_ISSUE, MENTION, complete,
-    deliver, prompted,
+    APP, C_CHAT, C_SID, D_ISSUE, D_SID, DELEGATION, HUMAN, ISSUE_DELEGATED, M_ISSUE, MENTION,
+    PROMPTED, chat_event, complete, deliver, prompted,
 )
 from test_adapter_outbound import (  # noqa: F401  (fixtures)
     D_CHAT, approval_prompt, env, new_adapter, session_env, settle,
@@ -25,7 +25,7 @@ from test_adapter_outbound import (  # noqa: F401  (fixtures)
 from hermes_linear import adapter as adapter_mod
 from hermes_linear import hooks
 from hermes_linear import outbound as outbound_mod
-from hermes_linear import questions
+from hermes_linear import questions, router
 from hermes_linear import sessions_open as sessions_open_mod
 from hermes_linear.models import ResolveControl, SetMode, StartTurn
 from hermes_linear.router import message_id
@@ -1416,3 +1416,77 @@ async def test_restart_then_answer(tmp_path, session_env):
         assert not any(c["type"] == "elicitation" for _, c, *_ in client.activities[before:])
     finally:
         await a.disconnect()
+
+
+# ------------------------------------- RET-309 §3.1: a pending question in a chat (no issue)
+
+
+async def _chat_with_pending_clarify(a, client, gw, session_env, monkeypatch):
+    """A chat turn asks a clarify that times out; ``issue_get`` calls are recorded."""
+    gets: list = []
+    real_get = client.issue_get
+
+    async def issue_get(issue_id):
+        gets.append(issue_id)
+        return await real_get(issue_id)
+
+    monkeypatch.setattr(client, "issue_get", issue_get)
+    await deliver(a, chat_event())
+    mid = gw.events[0].message_id
+    session_env(platform="linear", message_id=mid, chat_id=C_CHAT)
+    res = await a.send_clarify(C_CHAT, "Which env?", ["staging", "prod"], "clar-1", "sk",
+                               metadata=META)
+    assert res.success
+    await a.retire_clarify_card("clar-1", "expired")
+    await settle(a)
+    return gets
+
+
+async def test_blocked_label_skipped_for_chat(env, session_env, monkeypatch):
+    a, client, gw, store, order = env
+    gets = await _chat_with_pending_clarify(a, client, gw, session_env, monkeypatch)
+    row = store.control("clar-1")
+    assert row is not None and row.state == "pending"
+    assert row.ticket_id is None
+    assert questions.blocked_target(store, row) is None
+    assert gets == [] and client.issue_updates == []
+
+
+async def test_answer_turn_in_chat(env, session_env, monkeypatch):
+    """Ruling R2: the answer to a pending question in a chat starts a chat turn."""
+    a, client, gw, store, order = env
+    await _chat_with_pending_clarify(a, client, gw, session_env, monkeypatch)
+    await complete(a, gw.events[0])  # the asking turn ends
+    await settle(a)
+    enqueued: list = []
+    real = a.opener._enqueue
+
+    async def spy(d, **kw):
+        enqueued.append(d)
+        return await real(d, **kw)
+
+    monkeypatch.setattr(a.opener, "_enqueue", spy)
+    await deliver(a, chat_event(PROMPTED, body="staging", activity_id="act-ans"))
+    await settle(a)
+    body = 'Answer to "Which env?": staging'
+    assert enqueued == [StartTurn(
+        agent_session_id=C_SID, activity_id="act-ans", issue_id=None,
+        chat_id=router.chat_chat_id(C_SID), thread_id=None,
+        user_id=PROMPTED["agentActivity"]["userId"], user_name="Mike",
+        text=router.chat_header(C_SID, "Mike") + "\n\n" + body, first_turn=False,
+        ack=router.ACK_TEXT)]
+    ev = gw.events[-1]
+    assert ev.message_id == message_id(C_SID, "act-ans")
+    assert (ev.source.chat_id, ev.source.thread_id) == (C_CHAT, None)
+    assert store.control("clar-1") is None
+    assert client.issue_updates == []
+
+
+async def test_start_answer_turn_chat_without_session_still_dropped(env, caplog):
+    """Unknown session: unchanged, no turn and the warning."""
+    a, client, gw, store, order = env
+    d = ResolveControl(C_SID, "clar-x", "clarify", HUMAN, "x", state="pending",
+                       user_name="Mike", activity_id="act-x")
+    with caplog.at_level(logging.WARNING):
+        assert await a.opener._start_answer_turn(d, "body") is False
+    assert "no session or ticket" in caplog.text and gw.events == []

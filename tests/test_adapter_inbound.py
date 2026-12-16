@@ -1445,3 +1445,105 @@ async def test_new_turn_plan_request_failure_never_fails_turn(env, monkeypatch, 
     assert warns == [f"linear: plan rebuild for session {D_SID} failed: ValueError"]
     assert "secret detail" not in caplog.text
     assert a.turns.has_work(D_SID)  # the turn still started
+
+
+# ------------------------------- RET-309 §3.1: chats (no issue) skip ticket-only paths
+
+
+C_SID = "abcdef12-0000-4000-8000-0000000000c1"
+C_CHAT = f"chat:{C_SID}"
+C_PROMPT = "hello from the Workbench chat"
+C_HEADER = f"[Linear chat · session {C_SID} · Mike]"
+
+
+def chat_event(src: dict | None = None, *, sid: str = C_SID, body: str | None = None,
+               activity_id: str | None = None) -> dict:
+    """``src`` (default: the mention ``created``) as an issueless chat event, author Mike."""
+    ev = copy.deepcopy(MENTION if src is None else src)
+    s = ev["agentSession"]
+    s.pop("issueId", None)
+    s.pop("issue", None)
+    s["id"] = sid
+    s["sourceMetadata"] = None
+    s["creator"]["name"] = "Mike"
+    if isinstance(s.get("comment"), dict):
+        s["comment"].pop("issueId", None)
+    ev["agentActivity"]["agentSessionId"] = sid
+    ev["agentActivity"]["user"]["name"] = "Mike"
+    if src is None:
+        ev["promptContext"] = C_PROMPT
+    if body is not None:
+        ev["agentActivity"]["content"]["body"] = body
+    if activity_id is not None:
+        ev["agentActivity"]["id"] = activity_id
+    return ev
+
+
+def chat_turn(text: str = f"{C_HEADER}\n\n{C_PROMPT}", *, first_turn: bool = True,
+              activity_id: str = "act-c1"):
+    from hermes_linear.models import StartTurn
+
+    return StartTurn(agent_session_id=C_SID, activity_id=activity_id, issue_id=None,
+                     chat_id=C_CHAT, thread_id=None, user_id=HUMAN, user_name="Mike",
+                     text=text, first_turn=first_turn, ack="On it.")
+
+
+async def test_hand_off_chat_skips_ticket_context(env, monkeypatch):
+    a, client, gw, store, order = env
+    store.record_session(C_SID, None, None, "chat")
+    reads: list = []
+    for name in ("pending_context_batch", "consume_context"):
+        real = getattr(store, name)
+        monkeypatch.setattr(store, name,
+                            lambda *args, _n=name, _r=real, **kw: (reads.append((_n, args)),
+                                                                  _r(*args, **kw))[1])
+    timers: list = []
+    real_cancel = a.opener.cancel_delegation_timer
+    monkeypatch.setattr(a.opener, "cancel_delegation_timer",
+                        lambda issue_id: (timers.append(issue_id), real_cancel(issue_id)))
+    d = chat_turn()
+    await a._enqueue_turn(d, human=True)
+    await a.wait_idle()
+    (ev,) = gw.events
+    assert ev.text == d.text
+    assert (ev.source.chat_id, ev.source.thread_id) == (C_CHAT, None)
+    assert reads == [] and timers == []
+    assert [c for c in client.calls
+            if c[0] in ("issue_snapshot", "move_to_first_started", "issue_get")] == []
+
+
+async def test_chat_event_end_to_end_skips_ticket_context(env):
+    a, client, gw, store, order = env
+    await deliver(a, chat_event())
+    (ev,) = gw.events
+    assert ev.text == f"{C_HEADER}\n\n{C_PROMPT}"
+    assert ev.source.chat_id == C_CHAT
+    assert [c for c in client.calls
+            if c[0] in ("issue_snapshot", "move_to_first_started", "issue_get")] == []
+
+
+async def test_restore_plan_and_controls_skip_chat(env, plan_requests, monkeypatch):
+    from hermes_linear.models import Interrupt, LinkPR
+
+    a, client, gw, store, order = env
+    store.record_session(C_SID, None, None, "chat")
+    by_issue: list = []
+    real = store.controls_for_issue
+    monkeypatch.setattr(store, "controls_for_issue",
+                        lambda issue_id: (by_issue.append(issue_id), real(issue_id))[1])
+    newest: list = []
+    real_newest = store.newest_delegation_session
+    monkeypatch.setattr(store, "newest_delegation_session",
+                        lambda issue_id: (newest.append(issue_id), real_newest(issue_id))[1])
+    monkeypatch.setattr(store, "is_superpowers", lambda sid: True)  # even if it were marked
+    a._restore_plan(C_SID, None)
+    await a._execute(LinkPR(**{"issue_id": None, "url": PR_URL}), {})
+    # The chat's own controls are still found (a stop drops its pending question).
+    store.put_control("clar-c", "clarify", C_SID, 0, ["a", "b"], question="Which?")
+    store.mark_control_pending("clar-c", None)
+    assert [r.request_id for r in a._session_controls(C_SID)] == ["clar-c"]
+    await a._execute(Interrupt(C_SID), {})
+    await a.wait_idle()
+    assert store.control("clar-c") is None
+    assert by_issue == [] and newest == [] and plan_requests == []
+    assert client.links == [] and client.calls == []

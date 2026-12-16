@@ -842,6 +842,14 @@ class Store:
                 (issue_id,))
         return [self._control_row(r) for r in rows]  # type: ignore[misc]
 
+    def controls_for_session(self, agent_session_id: str) -> list[ControlRow]:
+        """All controls (any state) of one agent session, newest first (a chat's, RET-309)."""
+        with self._lock:
+            rows = self._all(
+                "SELECT * FROM pending_controls WHERE agent_session_id = ? "
+                "ORDER BY created_at DESC, rowid DESC", (agent_session_id,))
+        return [self._control_row(r) for r in rows]  # type: ignore[misc]
+
     @staticmethod
     def _control_row(r: sqlite3.Row | None) -> ControlRow | None:
         if r is None:

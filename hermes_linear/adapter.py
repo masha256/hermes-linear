@@ -571,7 +571,7 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         bounded, never raises) and, only if that session is already a superpowers session,
         rebuild its plan. The webhook never marks a session. No delegation session: no-op."""
         store = self._store
-        if store is None:
+        if store is None or d.issue_id is None:  # RET-309: no ticket, no PR link
             return
         sid: str | None = None
         try:
@@ -594,24 +594,30 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     def _session_controls(self, agent_session_id: str) -> list:
         store = self._store
         session = store.session(agent_session_id) if store is not None else None
-        if session is None:
+        if store is None or session is None:
             return []
+        if session.issue_id is None:  # RET-309: a chat has no ticket to fan out over
+            return store.controls_for_session(agent_session_id)
         return [r for r in store.controls_for_issue(session.issue_id)
                 if r.agent_session_id == agent_session_id]
 
     # ------------------------------------------------------------ turn engine glue
 
     async def _enqueue_turn(self, d: StartTurn, *, human: bool = False) -> asyncio.Task:
-        self.opener.cancel_delegation_timer(d.issue_id)
+        if d.issue_id is not None:  # RET-309: a chat has no delegation timer
+            self.opener.cancel_delegation_timer(d.issue_id)
         self.outbound.quiet_stop.pop(d.agent_session_id, None)  # R21: a new turn is answered
         task = self.turns.enqueue(d, human=human)
         self._restore_plan(d.agent_session_id, d.issue_id)
         return task
 
-    def _restore_plan(self, sid: str, issue_id: str) -> None:
+    def _restore_plan(self, sid: str, issue_id: str | None) -> None:
         """Linear clears a session's plan when a human prompts it (live test, RET-321), so
         a superpowers session's checklist is rebuilt at the start of every turn, on the
-        session's write queue. Never fails the turn."""
+        session's write queue. Never fails the turn. A chat (``issue_id`` None, RET-309)
+        keeps its todo plan: the superpowers plan comes from a ticket."""
+        if issue_id is None:
+            return
         store = self._store
         try:
             if store is not None and store.is_superpowers(sid):

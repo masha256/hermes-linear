@@ -31,9 +31,10 @@ _warned_teams: set[str] = set()  # teams already warned about a missing Blocked 
 
 def blocked_target(store: Store, row: ControlRow) -> str | None:
     """The issue that carries ``Blocked`` for ``row``: the session ticket's single open task,
-    else the session ticket; None when the agent session is unknown."""
+    else the session ticket; None when the agent session is unknown or is a chat (no ticket,
+    RET-309)."""
     session = store.session(row.agent_session_id)
-    if session is None:
+    if session is None or session.issue_id is None:
         return None
     tasks = store.open_tasks(session.issue_id)
     return tasks[0] if len(tasks) == 1 else session.issue_id

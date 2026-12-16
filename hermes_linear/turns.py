@@ -270,19 +270,21 @@ class TurnEngine:
         d = turn.decision
         if turn.ack is not None:
             await asyncio.wait({turn.ack}, timeout=ACK_TIMEOUT_S)  # ack before hand-off (§8.1)
-        ticket_session = d.thread_id is None
+        ticket_session = d.thread_id is None and d.issue_id is not None
         text = d.text
         items, watermark = ([], None)
-        if ticket_session:
+        snap = None
+        if d.issue_id is None:
+            pass  # RET-309: a chat has no ticket, so no digest, snapshot or auto-start
+        elif ticket_session:
             items, watermark = store.pending_context_batch(d.issue_id)
             digest = fold(items) if items else None
             if digest:
                 text = f"{digest}\n\n{text}"
-        snap = None
-        if d.first_turn and ticket_session:
-            snap = await self._snapshot(d.issue_id)
-            if snap:
-                text = f"{text}\n\n{snapshot_block(snap)}"
+            if d.first_turn:
+                snap = await self._snapshot(d.issue_id)
+                if snap:
+                    text = f"{text}\n\n{snapshot_block(snap)}"
         store.record_turn(turn.mid, d.agent_session_id, d.chat_id, d.thread_id)
         self.last_outcome.pop(key, None)
         source = self._build_source(chat_id=d.chat_id, chat_type="dm", user_id=d.user_id,

@@ -915,6 +915,42 @@ async def test_todo_suppressed_for_superpowers_session(env, session_env):
     assert all(c["action"] != "todo" for _s, c in acts(client, "action"))  # still returns early
 
 
+async def test_outbound_chat_session_no_ticket_reads(env, session_env, monkeypatch):
+    """RET-309 §3.1: in a chat (no issue) a response, a question, the superpowers triggers
+    and a todo ``finish`` make no ticket read; the todo plan is still written (by session)."""
+    from test_adapter_inbound import C_CHAT, C_SID, chat_event
+
+    a, client, gw, store, order = env
+    seen: list = []
+    for name in ("controls_for_issue", "mark_superpowers", "newest_delegation_session",
+                 "ticket"):
+        real = getattr(store, name)
+        monkeypatch.setattr(store, name,
+                            lambda *args, _n=name, _r=real: (seen.append((_n, args)),
+                                                             _r(*args))[1])
+    monkeypatch.setattr(a.plans, "request", lambda *args: seen.append(("plans.request", args)))
+    await deliver(a, chat_event())
+    session_env(platform="linear", message_id=gw.events[0].message_id, chat_id=C_CHAT)
+    meta = {"thread_id": None}
+    _skill_view(cid="sv1")
+    _sync("linear_sync_plan", cid="s1")
+    todo = json.dumps({"todos": [{"id": "1", "content": "Write tests", "status": "pending"}]})
+    hooks.on_post_tool_call("todo", {}, todo, "t", tool_call_id="c1")
+    await settle(a)
+    assert (await a.send_clarify(C_CHAT, "Which?", ["a", "b"], "clar-1", "sk",
+                                 metadata=meta)).success
+    assert (await a.send_clarify(C_CHAT, "Again?", ["a", "b"], "clar-2", "sk",
+                                 metadata=meta)).success  # replaces the first
+    r = await a.send(C_CHAT, "Done.", metadata=meta)
+    await settle(a)
+    assert r.success
+    assert seen == []
+    assert store.is_superpowers(C_SID) is False
+    assert _plans(client) == [(C_SID, [{"content": "Write tests", "status": "pending"}])]
+    assert client.pres_reads == [] and client.issue_updates == []
+    assert ("response", "Done.") in [(c["type"], c.get("body")) for _s, c in acts(client)]
+
+
 async def test_rebuild_coalesces(env, session_env):
     a, client, gw, store, order = env
     await _delegated(a, gw, session_env)
