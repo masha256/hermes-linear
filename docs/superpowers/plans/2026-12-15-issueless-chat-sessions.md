@@ -187,7 +187,7 @@ Linear: RET-309
 **Interfaces:**
 - Consumes: Task 2 `router.chat_issue`, `router.CHAT_PREFIX`.
 - Produces:
-  - `ToolContext.chat: bool = False`, set by `_resolve` when the found turn's chat id starts with `chat:`; then `session_issue_id is None` and `is_linear is True`.
+  - `ToolContext.chat: bool = False`, set by `_resolve` when the found turn's chat id starts with `chat:`; then `session_issue_id is None` and `is_linear is True`. Since Task 2 makes `_issue_of` return `None` for chat keys, `_lookup` must carry the raw chat id (`Target.key[0]`) alongside the issue so `_resolve` can tell "chat turn found" from "no turn found" (Ruling R1).
   - `agent_tools._treeless(ctx: ToolContext) -> bool`, which is `ctx.outside or ctx.chat`.
   - `agent_tools.CHAT_NO_TICKET` (the message in Global Constraints) and `agent_tools._ticket_only(ctx) -> dict | None`, which returns the refusal dict for a chat.
 
