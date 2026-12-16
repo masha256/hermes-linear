@@ -29,7 +29,8 @@ direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The fi
   `milestone?`): parent's, else session's (outside: `default_*` settings) team/project; others ask.
 - `linear_issue_update` (`id`, `title?`, `description?`, `state?`, `add_labels?`, `remove_labels?`,
   `parent?`, `project?`, create's others but `team`): `null` clears; `parent: ""` detaches.
-- `linear_comment` (`id`, `body`, `edit_marker?`, `reply_to?`: a comment UUID's thread, `resolve?`).
+- `linear_comment` (`id`, `body`, `edit_marker?`, `reply_to?`: a comment UUID's thread, `resolve?`);
+  it also replies in a document's thread (`id` = the document, `reply_to` required).
 - `linear_sync_spec` (`path`, `summary`), `linear_sync_plan` (`path`, `summary`): `path` ABSOLUTE.
 - `linear_task_state` (`id`, `state`, `summary?`, `question?`, `blocked_by?`): states in SDD below.
 - `linear_query` (`query`, `variables?`): read-only GraphQL; a result over 50,000 chars is refused.
@@ -122,10 +123,9 @@ points and questions (a turn that only moves a task along ends with a one-line r
   with `blocked_by` (`question` optional). `LABEL_MISSING`: ask once for a team `Blocked` label.
 
 **Finish.** Open the PR from the branch (load `superpowers:finishing-a-development-branch`
-for the mechanics; never merge). Then `linear_session_link` the PR URL and `linear_attach` it
-to the session ticket (`id=<session ticket>, url=<PR URL>`; `ALREADY_LINKED` means done). Move
-the project ticket to In Review (`linear_issue_update(id=<session ticket>, state="In Review")`),
-then end with the final reply (PR link and a short summary).
+for the mechanics; never merge). Then `linear_session_link` the PR URL and `linear_attach` it to
+the session ticket (`ALREADY_LINKED` means done). Move that ticket to In Review
+(`linear_issue_update(id=<session ticket>, state="In Review")`); final reply: PR link and summary.
 
 ## Large projects
 

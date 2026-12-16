@@ -1277,3 +1277,187 @@ def test_issue_field_schemas():
     for key in ("labels",):
         assert create[key]["type"] == "array"
     assert update["add_labels"]["type"] == update["remove_labels"]["type"] == "array"
+
+
+# ------------------------------------- linear_comment in a document thread (RET-310 §5)
+
+#: A bare UUID that no issue or document in the fake has.
+NOWHERE = "99999999-9999-4999-8999-999999999999"
+
+
+def _doc_thread(ws, issue="RET-2", project=None, title="Design"):
+    """A document (on ``issue``, or ``project``) with a human top-level comment and a
+    human reply to it: ``(document id, top, reply)``."""
+    did = ws.add_document(title, "text", **({"project": project} if project
+                                            else {"issue": issue}))
+    top = ws.add_document_comment(did, "question?")
+    return did, top, ws.add_document_comment(did, "more", parent=top)
+
+
+def _doc_requests(adapter, args):
+    return adapter._store.request("sk", tool_approval.digest("linear_comment", args))
+
+
+def test_document_reply_by_url_and_slug(pin_ctx, ws, adapter):
+    did, top, reply = _doc_thread(ws)
+    d = ws.documents[did]
+    out = linear_comment({"id": d["url"], "body": "answer", "reply_to": reply})
+    assert out == {"ok": True, "comment_id": out["comment_id"], "url": d["url"],
+                   "thread_id": top, "document_id": did}
+    c = ws.comments[out["comment_id"]]
+    assert (c["issue"], c["document_content"], c["body"], c["parent"]) == (
+        None, d["contentId"], "answer", top)
+    out2 = linear_comment({"id": d["slugId"], "body": "again", "reply_to": top})
+    assert out2["ok"] is True and out2["thread_id"] == top and out2["document_id"] == did
+    assert ws.writes() == [
+        ("comment_create_on_document", (d["contentId"], "answer", top)),
+        ("comment_create_on_document", (d["contentId"], "again", top))]
+    assert not any(c[0] == "issue_get" for c in ws.calls)  # a URL / slug is no issue
+    assert adapter._store.conn.execute(
+        "SELECT COUNT(*) FROM approval_requests").fetchone()[0] == 0
+
+
+def test_document_reply_to_comment_elsewhere_bad_args(pin_ctx, ws, adapter):
+    did, _, _ = _doc_thread(ws)
+    _, other_top, other_reply = _doc_thread(ws, title="Other")
+    issue_top, _ = _thread(ws)
+    for ref in (other_top, other_reply, issue_top, "comment-nope"):
+        for extra in ({}, {"resolve": True}):
+            out = linear_comment({"id": did, "body": "x", "reply_to": ref, **extra})
+            assert out == {"ok": False, "error": "BAD_ARGS"}, ref
+    assert ws.writes() == []
+
+
+def test_document_reply_needs_reply_to_and_no_marker(pin_ctx, ws):
+    did, top, _ = _doc_thread(ws)
+    d = ws.documents[did]
+    for ref in (d["url"], d["slugId"], did):
+        assert linear_comment({"id": ref, "body": "x"}) == {"ok": False, "error": "BAD_ARGS"}
+        assert linear_comment({"id": ref, "body": "x", "edit_marker": "status"}) == {
+            "ok": False, "error": "BAD_ARGS"}
+        assert linear_comment({"id": ref, "body": "x", "edit_marker": "status",
+                               "reply_to": top}) == {"ok": False, "error": "BAD_ARGS"}
+    assert ws.writes() == []
+
+
+def test_document_reply_resolve(pin_ctx, ws):
+    did, top, reply = _doc_thread(ws)
+    out = linear_comment({"id": did, "body": "done", "reply_to": reply, "resolve": True})
+    assert out["ok"] is True and out["thread_id"] == top and out["resolved"] is True
+    assert "already_resolved" not in out
+    content = ws.documents[did]["contentId"]
+    assert ws.writes() == [("comment_create_on_document", (content, "done", top)),
+                           ("comment_resolve", (top, out["comment_id"]))]
+    assert ws.comments[top]["resolved_at"] is not None
+    again = linear_comment({"id": did, "body": "more", "reply_to": top, "resolve": True})
+    assert again["resolved"] is True and again["already_resolved"] is True
+    assert [w[0] for w in ws.writes()].count("comment_resolve") == 1
+
+
+def test_document_resolve_failure_after_post_keeps_the_reply(pin_ctx, ws):
+    did, top, _ = _doc_thread(ws)
+
+    async def refuse(comment_id, resolving_comment_id):
+        raise LinearError("forbidden", code="FORBIDDEN", detail="Not allowed to resolve")
+
+    ws.comment_resolve = refuse
+    out = linear_comment({"id": did, "body": "done", "reply_to": top, "resolve": True})
+    new = next(c for c in ws.comments if ws.comments[c]["body"] == "done")
+    assert out == {"ok": False, "error": "FORBIDDEN", "message": "Not allowed to resolve",
+                   "comment_id": new, "thread_id": top, "posted": True}
+
+
+def test_bare_uuid_issue_first(pin_ctx, ws, adapter):
+    """A bare UUID naming an issue takes the issue path, never the document one (Review
+    Focus 4: an out-of-scope issue with a document comment is the issue path's refusal,
+    no document fallback and no approval request)."""
+    _, top, _ = _doc_thread(ws)
+    in_scope = ws.add_issue("RET-7", uuid="11111111-1111-4111-8111-111111111111",
+                            parent=SELF)
+    away = ws.add_issue("OTH-7", uuid="22222222-2222-4222-8222-222222222222", project=None)
+    for iid in (in_scope, away):
+        out = linear_comment({"id": iid, "body": "x", "reply_to": top})
+        assert out == {"ok": False, "error": "COMMENT_NOT_ON_ISSUE"}, iid
+    assert not any(c[0] == "document_get" for c in ws.calls)
+    assert ws.writes() == []
+    assert adapter._store.conn.execute(
+        "SELECT COUNT(*) FROM approval_requests").fetchone()[0] == 0
+    # an issue comment by bare UUID is unchanged
+    itop = ws.add_comment(in_scope, "q?", user=HUMAN)
+    out = linear_comment({"id": in_scope, "body": "a", "reply_to": itop})
+    assert out["ok"] is True and out["issue"] == "RET-7"
+
+
+def test_bare_uuid_document_fallback_and_not_found(pin_ctx, ws):
+    did, top, _ = _doc_thread(ws)
+    out = linear_comment({"id": did, "body": "answer", "reply_to": top})
+    assert out["ok"] is True and out["document_id"] == did
+    assert [c for c in ws.calls if c[0] in {"issue_get", "document_get"}][:2] == [
+        ("issue_get", did), ("document_get", did)]
+    # neither an issue nor a document: the issue path's not-found
+    out = linear_comment({"id": NOWHERE, "body": "x", "reply_to": top})
+    assert out["ok"] is False and out["error"] == "NOT_FOUND"
+    # a slug or document URL that names nothing: the document miss
+    for ref in ("abcdef123456", "https://linear.app/x/document/gone-abcdef123456"):
+        out = linear_comment({"id": ref, "body": "x", "reply_to": top})
+        assert out == {"ok": False, "error": "DOCUMENT_NOT_FOUND"}, ref
+    assert len(ws.writes()) == 1
+
+
+def test_document_reply_created_by_ticket_no_prompt(pin_ctx, ws, adapter):
+    did, top, _ = _doc_thread(ws, project=PROJECT["id"])
+    adapter._store.record_document(SELF, did)
+    out = linear_comment({"id": did, "body": "answer", "reply_to": top})
+    assert out["ok"] is True and out["document_id"] == did
+    assert adapter._store.conn.execute(
+        "SELECT COUNT(*) FROM approval_requests").fetchone()[0] == 0
+
+
+def test_document_reply_out_of_scope_asks(pin_ctx, ws, adapter):
+    did, top, _ = _doc_thread(ws, issue="OTH-9", title="Their doc")
+    args = {"id": did, "body": "answer", "reply_to": top, "resolve": True}
+    out = linear_comment(dict(args))
+    assert needs_approval(out) and "Their doc" in out["message"]
+    assert ws.writes() == []
+    req = _doc_requests(adapter, args)
+    assert req.targets == [did] and '\n- document "Their doc"\n' in req.message
+    assert adapter._store.arm_request("sk", req.digest) is not None
+    out = linear_comment(dict(args))
+    assert out["ok"] is True and out["resolved"] is True and out["thread_id"] == top
+    assert [w[0] for w in ws.writes()] == ["comment_create_on_document", "comment_resolve"]
+    # a project document nobody recorded asks too; deny mode refuses
+    pdid, ptop, _ = _doc_thread(ws, project=PROJECT["id"], title="Project doc")
+    assert needs_approval(linear_comment({"id": pdid, "body": "x", "reply_to": ptop}))
+    deny_mode(adapter)
+    assert linear_comment({"id": pdid, "body": "y", "reply_to": ptop}) == {
+        "ok": False, "error": "OUT_OF_SCOPE"}
+    assert len(ws.writes()) == 2
+
+
+def test_document_reply_outside_is_a_target_with_footer(pin_ctx, ws, adapter, origin):
+    did, top, _ = _doc_thread(ws, issue="RET-1", title="Session doc")
+    adapter._store.record_document(SELF, did)  # in scope in a session, not outside
+    pin_ctx(linear=False)
+    args = {"id": did, "body": "answer", "reply_to": top}
+    outside(adapter, "approve")
+    out = linear_comment(dict(args))
+    assert needs_approval(out) and "Session doc" in out["message"]
+    assert ws.writes() == []
+    req = _doc_requests(adapter, args)
+    assert req.targets == [did]
+    assert adapter._store.arm_request("sk", req.digest) is not None
+    out = linear_comment(dict(args))
+    assert out["ok"] is True
+    assert ws.comments[out["comment_id"]]["body"] == "answer" + FOOTER
+    outside(adapter, "deny")
+    assert linear_comment(dict(args)) == {"ok": False, "error": "NOT_LINEAR_SESSION"}
+    pin_ctx(chat=True)  # a Linear chat with no ticket: always a target too
+    assert needs_approval(linear_comment({"id": did, "body": "c", "reply_to": top}))
+    assert len(ws.writes()) == 1
+
+
+def test_comment_schema_names_document_threads():
+    s = TOOL_SCHEMAS["linear_comment"]
+    assert "document" in s["description"]
+    assert "document" in s["parameters"]["properties"]["id"]["description"]
+    assert "document" in s["parameters"]["properties"]["reply_to"]["description"]
