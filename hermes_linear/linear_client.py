@@ -1134,8 +1134,10 @@ class LinearClient:
 
     @staticmethod
     def _container(d: dict) -> dict | None:
-        """``{kind, id, name}`` of the main query's container fields, first set wins;
-        ``None`` when none is set (then only an initiative is left)."""
+        """``{kind, id, name}`` of the main query's container fields, the most specific set
+        one wins (issue, project, cycle, release, then team: a cycle's document also
+        carries its team; Ruling R6); ``None`` when none is set (then only an initiative
+        is left)."""
         def ref(kind: str, node: Any, name: Any) -> dict | None:
             return ({"kind": kind, "id": node.get("id"), "name": name(node)}
                     if isinstance(node, dict) else None)
@@ -1145,9 +1147,9 @@ class LinearClient:
 
         found = (ref("issue", d.get("issue"), lambda n: n.get("identifier"))
                  or ref("project", d.get("project"), lambda n: n.get("name"))
-                 or ref("team", d.get("team"), lambda n: n.get("key"))
                  or ref("cycle", d.get("cycle"), cycle_name)
-                 or ref("release", d.get("release"), lambda n: n.get("name")))
+                 or ref("release", d.get("release"), lambda n: n.get("name"))
+                 or ref("team", d.get("team"), lambda n: n.get("key")))
         if found is None and d.get("isWorkspaceLevel"):
             found = {"kind": "workspace", "id": None, "name": None}
         return found or ref("personal", d.get("personalUser"), lambda n: n.get("name"))

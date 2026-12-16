@@ -534,20 +534,21 @@ class FakeWorkspace:
         return found
 
     def _container(self, d: dict) -> dict | None:
-        """``LinearClient.document_get``'s ``container`` for the fake's container kinds."""
+        """``LinearClient.document_get``'s ``container`` for the fake's container kinds, in
+        its order (Ruling R6: cycle and release before team)."""
         if d["issue"]:
             return {"kind": "issue", "id": d["issue"],
                     "name": self.issues[d["issue"]]["identifier"]}
         if d["project"]:
             return {"kind": "project", "id": d["project"], "name": self._proj(d["project"])["name"]}
-        if d["team"]:
-            return {"kind": "team", "id": d["team"], "name": self._team(d["team"])["key"]}
         if d["cycle"]:
             c = self._cycle(d["cycle"])
             return {"kind": "cycle", "id": c["id"], "name": c.get("name") or str(c["number"])}
         if d["release"]:
             return {"kind": "release", "id": d["release"],
                     "name": self._release(d["release"])["name"]}
+        if d["team"]:
+            return {"kind": "team", "id": d["team"], "name": self._team(d["team"])["key"]}
         return None
 
     @staticmethod

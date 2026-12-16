@@ -431,41 +431,57 @@ async def test_e2e_relation_out_of_scope(e2e):
     assert len(h.notified) == 1 and store.request(SK, d) is None
 
 
-async def test_e2e_document_one_prompt(e2e, monkeypatch):
-    """RET-164 (Review Focus 1): ``linear_document`` create on an out-of-scope issue. The
-    hook digests the model's raw args, the handler gets Hermes's real ``coerce_tool_args``
-    output for the plugin's registered schema. One card (``- OTH-9 "Unrelated"``), and after
-    "Allow once" the identical re-call creates the document exactly once. A read (``get``)
-    of it afterwards never asks."""
+@pytest.mark.parametrize("box, line, target, write", [
+    ({"issue": "OTH-9"}, '- OTH-9 "Unrelated"', OTHER, (OTHER, None)),
+    ({"team": "RET"}, '- team "RET"', "team-1", (None, None, {"team_id": "team-1"})),
+    ({"cycle": "7"}, '- cycle "Sprint 7"', "cyc-7", (None, None, {"cycle_id": "cyc-7"})),
+    ({"release": "1.0"}, '- release "1.0"', "rel-1", (None, None, {"release_id": "rel-1"})),
+    ({"parent": "theirs"}, '- document "Their doc"', "theirs",
+     (None, None, {"parent_id": "theirs"})),
+], ids=["issue", "team", "cycle", "release", "parent"])
+async def test_e2e_document_one_prompt(e2e, monkeypatch, box, line, target, write):
+    """RET-164 (Review Focus 1), RET-310: ``linear_document`` create on an out-of-scope
+    issue, a team, a cycle, a release or under another document. The hook digests the
+    model's raw args, the handler gets Hermes's real ``coerce_tool_args`` output for the
+    plugin's registered schema (``cycle: "7"`` stays a string). One card, and after "Allow
+    once" the identical re-call creates the document exactly once. A read (``get``) of it
+    afterwards never asks."""
     import copy
 
     from tools.arg_coercion import coerce_tool_args
     from tools.registry import registry
 
     h, a, client, gw, store, ws, config = e2e
+    from fake_workspace import TEAM
+    ws.cycles_rows[TEAM] = [{"id": "cyc-7", "number": 7, "name": "Sprint 7"}]
+    ws.add_release("rel-1", "1.0")
+    if "parent" in box:
+        theirs = ws.add_document("Their doc", issue="OTH-9")
+        box = {"parent": theirs}
+        target, write = theirs, (None, None, {"parent_id": theirs})
     tool = "linear_document"
     real_get_schema = registry.get_schema
     monkeypatch.setattr(registry, "get_schema", lambda name: copy.deepcopy(
         agent_tools.TOOL_SCHEMAS[name]) if name == tool else real_get_schema(name))
-    raw = {"action": "create", "title": "Notes", "content": "", "issue": "OTH-9"}
+    raw = {"action": "create", "title": "Notes", "content": "", **box}
     coerced = coerce_tool_args(tool, copy.deepcopy(raw))
     assert coerced == raw  # all strings: Hermes hands them on unchanged
     first = await h.run(tool, raw, cid="c-first", coerced=coerced)
     assert first["ok"] is False and first["error"] == "APPROVAL_REQUIRED", first
     assert ws.writes() == []
     d = tool_approval.digest(tool, raw)
-    assert d == tool_approval.digest(tool, coerced) and store.request(SK, d).targets == [OTHER]
+    assert d == tool_approval.digest(tool, coerced) and store.request(SK, d).targets == [target]
     task = asyncio.create_task(h.run(tool, raw, cid="c-again", coerced=coerced))
     await _until(lambda: len(h.sent) == 1, "the approval select")
     data = h.notified[-1]
     assert data["command"] == f"<{tool}> (plugin approval rule)"
-    assert '\n- OTH-9 "Unrelated"\n' in data["description"]
+    assert f'\n{line}\n' in data["description"]
     assert data["description"].endswith(f"digest: {d}")
     assert ws.writes() == []
     await deliver(a, prompted(D_SID, D_ISSUE, "Allow once", "act-ans"))
     out = await task
-    assert out["ok"] is True and out["issue"] == "OTH-9", out
-    assert ws.writes() == [("document_create", ("Notes", "", OTHER, None))]
+    assert out["ok"] is True, out
+    assert ws.writes() == [("document_create", ("Notes", "", *write))]
     assert len(h.notified) == 1 and store.request(SK, d) is None
     assert store.documents_by(SELF) == {out["document_id"]}
     got = await h.run(tool, {"action": "get", "id": out["document_id"]}, cid="c-get")

@@ -11,9 +11,8 @@ delegated ticket starts with "build with hermes" or the repo has `.hermes-linear
 overlay: at each stage, load `superpowers:<stage>`, follow it, then apply the differences below.
 Never restate or edit superpowers itself. Git is the source of truth; Linear holds rendered copies.
 
-**Without superpowers** (`superpowers:<stage>` not found): say once in the thread that it isn't
-installed, so there is no spec → plan → SDD and no task sub-tickets. Skip Setup and Per-stage
-differences; work the ticket directly with the tools, per Questions and approvals.
+**Without superpowers** (`superpowers:<stage>` not found): say so once in the thread (no spec,
+plan, SDD or task sub-tickets); skip Setup and Per-stage differences; work per Questions and approvals.
 
 ## Calling the tools
 
@@ -38,8 +37,9 @@ direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The fi
 - `linear_session_link` (`url`, `label?`): show a link (the PR) on this turn's agent session.
 - `linear_relation` (`id`, `type`: `blocks|blocked_by|related|duplicate_of`, `other`).
 - `linear_lookup` (`kind`, `team?`, `project?`, `query?`): the names (and ids) write tools accept.
-- `linear_project` (`action`: `get|post_update|milestone|link`, `project?`, …) and `linear_document`
-  (`action`: `get|create|update`, `id?`, `title?`, `content?`, `issue?|project?`): projects, docs.
+- `linear_project` (`action`: `get|post_update|milestone|link`, `project?`, …): projects.
+- `linear_document` (`action`: `get|create|update`, `id?`, `title?`, `content?`; create in one of
+  `issue?|project?|team?|cycle?|release?`, or as a page under `parent?`): documents.
 
 They act as the Linear app, never raise and fail as `{"ok": false, "error": …}`. Re-runs are safe (a
 URL re-link is `ALREADY_LINKED`, a relation `ALREADY_RELATED`, any other one between the pair

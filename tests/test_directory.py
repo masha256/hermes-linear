@@ -52,6 +52,9 @@ class StubClient:
     async def milestones(self, project_id):
         return self._next("milestones", project_id)
 
+    async def releases(self):
+        return self._next("releases")
+
     def fetches(self, kind: str) -> int:
         return sum(1 for k, _ in self.calls if k == kind)
 
@@ -191,7 +194,7 @@ async def test_ambiguous():
 @pytest.mark.parametrize("kind,code,scope", [
     ("teams", "TEAM_NOT_FOUND", ""), ("users", "USER_NOT_FOUND", ""),
     ("cycles", "CYCLE_NOT_FOUND", "t1"), ("projects", "PROJECT_NOT_FOUND", ""),
-    ("milestones", "MILESTONE_NOT_FOUND", "p1")])
+    ("milestones", "MILESTONE_NOT_FOUND", "p1"), ("releases", "RELEASE_NOT_FOUND", "")])
 async def test_miss_codes_and_candidate_shapes(kind, code, scope):
     row = {"teams": {"id": "t1", "key": "RET", "name": "Retail"},
            "users": {"id": "u1", "name": "Sam", "displayName": "sam", "email": "s@x",
@@ -199,10 +202,11 @@ async def test_miss_codes_and_candidate_shapes(kind, code, scope):
            "cycles": {"id": "c1", "number": 4, "name": "", "startsAt": "a", "endsAt": "b",
                       "current": True},
            "projects": {"id": "p1", "name": "Orion", "state": "started"},
-           "milestones": {"id": "m1", "name": "Beta"}}[kind]
+           "milestones": {"id": "m1", "name": "Beta"},
+           "releases": {"id": "r1", "name": "1.0", "extra": "x"}}[kind]
     shape = {"teams": ["id", "key", "name"], "users": ["id", "name", "displayName", "app"],
              "cycles": ["id", "number", "name"], "projects": ["id", "name"],
-             "milestones": ["id", "name"]}[kind]
+             "milestones": ["id", "name"], "releases": ["id", "name"]}[kind]
     d = Directory(StubClient(**{kind: [[row]]}), clock=Clock())
     with pytest.raises(_Refusal) as ei:
         await d.resolve(kind, scope, "zzz", lambda rows, ref: None)

@@ -1200,6 +1200,22 @@ async def test_document_get_container_kinds(fake, client, fields, container):
     assert fake.gql_calls("DocumentInitiative") == []
 
 
+@pytest.mark.parametrize("fields, kind", [
+    ({"cycle": {"id": "c1", "number": 7, "name": "Sprint 7"}}, "cycle"),
+    ({"release": {"id": "r1", "name": "1.0"}}, "release"),
+    ({"issue": {"id": "i1", "identifier": "RET-340", "title": "T"}}, "issue"),
+    ({"project": {"id": "p1", "name": "Orion"}}, "project"),
+])
+async def test_document_get_specific_container_beats_team(fake, client, fields, kind):
+    """Ruling R6: a cycle (or release, issue, project) document also carries its team;
+    the more specific container wins."""
+    fake.on("DocumentGet", {"data": {"document": {
+        **DOC_FULL, "team": {"id": "t1", "key": "RET", "name": "Retail"}, **fields}}})
+    fake.on("DocumentsFiltered", PAGES_NONE)
+    got = await client.document_get("a1b2c3d4e5f6")
+    assert got["container"]["kind"] == kind
+
+
 async def test_document_get_query_selects_containers_not_initiative(fake, client):
     fake.on("DocumentGet", {"data": {"document": {
         **DOC_FULL, "project": {"id": "p1", "name": "Orion"}}}})

@@ -65,7 +65,9 @@ FIELD_TYPES: dict[str, dict[str, str]] = {
                        "name": "string", "description": "string|null",
                        "target_date": "string|null", "url": "string", "label": "string"},
     "linear_document": {"action": "string", "id": "string", "title": "string",
-                        "content": "string", "issue": "string", "project": "string"},
+                        "content": "string", "issue": "string", "project": "string",
+                        "team": "string", "cycle": "string", "release": "string",
+                        "parent": "string"},
 }
 
 
