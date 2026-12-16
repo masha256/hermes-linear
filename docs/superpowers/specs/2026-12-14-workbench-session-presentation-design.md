@@ -52,6 +52,7 @@ wording is kept in parentheses there):
 | R15 | §5.1 | No activities (replies, thoughts, actions, errors, questions) are posted to a dismissed session until a new turn; title, checklist and link updates still go out. |
 | R16 | §1.1, §1.2, §3.1 | A PR attach never marks a session; it rebuilds only sessions already marked (amends R6 for the attach). |
 | R17 | §5.1 | A `created`/`prompted` event on a session whose `dismissedAt` is set still interrupts (no turn), and logs one WARNING with the sid and action, no content. |
+| R18 | §1.2 | Linear clears a session's plan when a human prompts it (live test, RET-321), so every turn on a superpowers session requests a rebuild. A failed request logs one WARNING and never fails the turn. |
 
 ## Facts measured before the design (2026-12-14, on this session `2b23d741…`)
 
@@ -112,7 +113,9 @@ for the `linear_*` tools):
   session, §1.1, ruling R6);
 - `linear_attach` with a GitHub PR URL (§3.1), for sessions already marked only; it
   never marks one (ruling R16; was: also marks the session, ruling R6);
-- a PR attachment webhook (§3.2), when the target session is a superpowers session.
+- a PR attachment webhook (§3.2), when the target session is a superpowers session;
+- the start of every turn on a superpowers session, because Linear clears a session's
+  plan when a human prompts it (found in the live test, ruling R18).
 
 A rebuild targets the turn's agent session, plus the ticket's newest delegation session
 when that is a different superpowers session. A sync from an @mention thread then also

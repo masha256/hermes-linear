@@ -1378,3 +1378,40 @@ async def test_pr_attachment_link_bounded(env, plan_requests, monkeypatch, caplo
         await deliver(a, pr_attachment())
     assert time.monotonic() - start < 2.0
     assert "PR link" in caplog.text and "TimeoutError" in caplog.text
+
+
+# Live test (RET-321): Linear clears a session's plan when a human prompts it again, so a
+# superpowers session's checklist is rebuilt at the start of every turn.
+
+async def test_new_turn_rebuilds_superpowers_plan(env, plan_requests):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.mark_superpowers(D_SID, D_ISSUE)
+    plan_requests.clear()
+    await deliver(a, prompted(D_SID, D_ISSUE, "ok", "act-again"))
+    assert plan_requests == [(D_SID, D_ISSUE)]
+
+
+async def test_new_turn_skips_plan_for_unmarked_session(env, plan_requests):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    await deliver(a, prompted(D_SID, D_ISSUE, "ok", "act-again"))
+    assert plan_requests == []
+
+
+async def test_new_turn_plan_request_failure_never_fails_turn(env, monkeypatch, caplog):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.mark_superpowers(D_SID, D_ISSUE)
+
+    def boom(sid, issue):
+        raise ValueError("secret detail")
+
+    monkeypatch.setattr(a.plans, "request", boom)
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, prompted(D_SID, D_ISSUE, "ok", "act-again"))
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "plan rebuild" in r.getMessage()]
+    assert warns == [f"linear: plan rebuild for session {D_SID} failed: ValueError"]
+    assert "secret detail" not in caplog.text
+    assert a.turns.has_work(D_SID)  # the turn still started

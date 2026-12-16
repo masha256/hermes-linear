@@ -596,7 +596,21 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self.opener.cancel_delegation_timer(d.issue_id)
         # A session prompted again after a dismissal is live again: its stops are answered.
         self.outbound.dismissed.pop(d.agent_session_id, None)
-        return self.turns.enqueue(d, human=human)
+        task = self.turns.enqueue(d, human=human)
+        self._restore_plan(d.agent_session_id, d.issue_id)
+        return task
+
+    def _restore_plan(self, sid: str, issue_id: str) -> None:
+        """Linear clears a session's plan when a human prompts it (live test, RET-321), so
+        a superpowers session's checklist is rebuilt at the start of every turn, on the
+        session's write queue. Never fails the turn."""
+        store = self._store
+        try:
+            if store is not None and store.is_superpowers(sid):
+                self.plans.request(sid, issue_id)
+        except Exception as exc:  # noqa: BLE001 - a presentation write never fails a turn
+            log.warning("linear: plan rebuild for session %s failed: %s", sid,
+                        type(exc).__name__)
 
     async def _post_ack(self, sid: str, content: dict, **kw) -> bool:
         if self.outbound.drop_dismissed(sid, content):  # R15: success, nothing posted

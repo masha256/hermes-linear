@@ -69,7 +69,7 @@ A write outside the ticket asks first, with **Allow once** / **Deny**:
 | @mention the agent in another thread on a delegated ticket | The agent answers there, in the same ticket session. |
 | @mention the agent on a ticket that isn't delegated | A one-off session for that thread only. |
 | Open a delegated session in Workbench or the agent panel | Its title is `<ID> · <ticket title>`, set once when the session starts, so your own rename sticks. @mention sessions keep Linear's title. |
-| Follow a *build with hermes* session | Its checklist shows Design, Spec, Plan, each `T<n>` task and Pull request, built from the ticket, and refreshes when the agent syncs, moves a task or attaches a PR. Other sessions, even ones where the agent attaches a PR, show the agent's todo list. |
+| Follow a *build with hermes* session | Its checklist shows Design, Spec, Plan, each `T<n>` task and Pull request, built from the ticket, and refreshes when the agent syncs, moves a task or attaches a PR, and at the start of each turn. Other sessions, even ones where the agent attaches a PR, show the agent's todo list. |
 | Attach a GitHub PR to a delegated ticket, or have the agent attach one | The session shows a "Pull request" link to it, and a build session's checklist marks the Pull request entry done. |
 | Watch a turn in progress | What the agent says between tool calls appears as replies, and the session stays active until the final answer. |
 | Press **Stop** | The running turn stops, and the agent says what it finished. |
