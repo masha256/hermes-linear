@@ -894,6 +894,54 @@ async def test_chat_created_logs_payload_info(ctx, caplog):
     assert not [r for r in caplog.records if "created (no issue)" in r.getMessage()]
 
 
+async def test_chat_refused_created_still_logs_payload(store, caplog):
+    # Ruling R3: the created payload is logged before the actor check.
+    ctx = RouterContext(store=store, app_user_id=APP, allowed=_no)
+    ev = _chat_created()
+    with caplog.at_level(logging.INFO, logger="hermes_linear.router"):
+        out = await route(ev, ctx)
+    assert out == [Refuse(C_SID, REFUSAL_TEXT)]
+    recs = [r for r in caplog.records
+            if f"chat session {C_SID} created (no issue)" in r.getMessage()]
+    assert len(recs) == 1 and recs[0].levelno == logging.INFO
+    assert recs[0].getMessage().split("payload=", 1)[1] == json.dumps(ev, default=str)
+
+
+async def test_issueless_prompted_on_delegation_row_keeps_ticket(ctx, store):
+    # Ruling R4: a stored ticket session is not a chat; its row is never rewritten.
+    await route(copy.deepcopy(DELEGATION), ctx)
+    before = store.ticket(D_ISSUE)
+    out = await route(_chat_prompted("still on it?", sid=D_SID), ctx)
+    (turn,) = _turns(out)
+    assert all(not isinstance(d, Refuse) for d in out)
+    assert turn.issue_id == D_ISSUE
+    # The router never applies SetMode itself; the key uses max(generation, 1).
+    gen = max(before.generation, 1)
+    assert (turn.chat_id, turn.thread_id) == (ticket_chat_id(D_ISSUE, gen), None)
+    assert not turn.chat_id.startswith(CHAT_PREFIX)
+    assert turn.text.startswith(f"[Linear {before.identifier} · thread ")
+    assert turn.text.endswith("\n\nstill on it?")
+    row = store.session(D_SID)
+    assert (row.kind, row.issue_id) == ("delegation", D_ISSUE)
+    after = store.ticket(D_ISSUE)
+    assert (after.identifier, after.team_id) == (before.identifier, before.team_id)
+    assert _ticket_count(store) == 1
+
+
+async def test_issueless_prompted_on_mention_row_keeps_ticket(ctx, store):
+    await route(copy.deepcopy(MENTION), ctx)
+    before = store.ticket(M_ISSUE)
+    out = await route(_chat_prompted("and this?", sid=M_SID), ctx)
+    (turn,) = _turns(out)
+    assert turn.issue_id == M_ISSUE
+    assert (turn.chat_id, turn.thread_id) == (M_ISSUE, M_SID)
+    assert turn.text.startswith(f"[Linear {before.identifier} · thread ")
+    row = store.session(M_SID)
+    assert (row.kind, row.issue_id) == ("mention", M_ISSUE)
+    after = store.ticket(M_ISSUE)
+    assert (after.identifier, after.team_id) == (before.identifier, before.team_id)
+
+
 async def test_no_session_id_warns(ctx, caplog):
     ev = _chat_created()
     del ev["agentSession"]["id"]

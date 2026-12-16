@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .access import REFUSAL_TEXT
-from .constants import DELEGATION_WAIT_S, DESCRIPTION_SNIPPET
+from .constants import DELEGATION_WAIT_S, DESCRIPTION_SNIPPET, PAYLOAD_LOG_CAP
 from .models import (
     AddContext,
     AwaitDelegation,
@@ -228,10 +228,16 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
                     "%s, agentActivity keys %s); ignored",
                     action, sorted(session), sorted(activity))
         return [Ignore("agent session event without session")]
-    if not issue_id:
-        return await _chat_event(event, ctx, sid, session, activity)
-    root_comment_id = session.get("commentId") or _d(session.get("comment")).get("id")
     is_mention = _d(session.get("sourceMetadata")).get("type") == "comment"
+    if not issue_id:
+        # Ruling R4: a session the store holds with an issue is a ticket session, not a
+        # chat. It takes the ticket path with the stored issue; its row keeps its kind.
+        known = store.session(sid)
+        if known is None or known.issue_id is None:
+            return await _chat_event(event, ctx, sid, session, activity)
+        issue_id = known.issue_id
+        is_mention = known.kind == "mention"
+    root_comment_id = session.get("commentId") or _d(session.get("comment")).get("id")
 
     if action == "created":
         own = _plugin_created_row(store, sid, root_comment_id)
@@ -331,9 +337,6 @@ def _actor_and_author(action: Any, session: dict, activity: dict) -> tuple[Any, 
     return actor, author or DEFAULT_AUTHOR
 
 
-PAYLOAD_LOG_CAP = 20_000  # RET-309 §4: characters of a chat's created payload in the log
-
-
 async def _chat_event(event: dict, ctx: RouterContext, sid: str, session: dict,
                       activity: dict) -> list[Decision]:
     """RET-309 §1: an agent session with no issue (a Workbench chat), ``created`` or
@@ -343,15 +346,17 @@ async def _chat_event(event: dict, ctx: RouterContext, sid: str, session: dict,
     action = event.get("action")
     root_comment_id = session.get("commentId") or _d(session.get("comment")).get("id")
     ctx.store.record_session(sid, None, root_comment_id, "chat")
+    if action == "created":
+        # Chats are rare and their shape is unknown: every created payload is logged
+        # (capped), before the actor check so a refused chat is logged too (ruling R3).
+        log.info("linear: chat session %s created (no issue); payload=%s",
+                 sid, json.dumps(event, default=str)[:PAYLOAD_LOG_CAP])
     actor, author = _actor_and_author(action, session, activity)
     if not actor or not await ctx.allowed(actor):
         return [Refuse(sid, REFUSAL_TEXT)]
 
     body = _d(activity.get("content")).get("body") or ""
     if action == "created":
-        # Chats are rare and their shape is unknown: every created payload is logged (capped).
-        log.info("linear: chat session %s created (no issue); payload=%s",
-                 sid, json.dumps(event, default=str)[:PAYLOAD_LOG_CAP])
         body = (event.get("promptContext") or body
                 or _d(session.get("comment")).get("body") or "")
     else:

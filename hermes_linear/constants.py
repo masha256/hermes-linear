@@ -14,6 +14,8 @@ TYPING_MIN_INTERVAL_S = 60
 DESCRIPTION_SNIPPET = 800
 SNAPSHOT_DESCRIPTION = 2_000
 RESULT_PREVIEW = 500
+#: RET-309 §4: characters of a chat's created payload / first context in one INFO line.
+PAYLOAD_LOG_CAP = 20_000
 USER_CACHE_TTL_S = 3_600
 TOKEN_RENEW_MARGIN_S = 86_400
 TEST_WEBHOOK_PREFIX = "hermes-linear-test-"  # webhookId prefix of `hermes linear test` probes
