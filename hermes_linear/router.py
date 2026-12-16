@@ -183,14 +183,17 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
         log.warning("linear: unhandled agent session action %r (agentSession keys %s, "
                     "agentActivity keys %s); %s",
                     action, sorted(session), sorted(activity),
-                    "stopping the session without a reply" if dismissed else "ignored")
+                    "stopping the session" if dismissed else "ignored")
         if not sid or not dismissed:
             return [Ignore(f"unhandled agent session action {action!r}")]
-        return [Interrupt(sid, dismissed=True)]
-    if sid and session.get("dismissedAt"):  # §5.1: a dismissed session never starts a turn
+        return [Interrupt(sid)]  # R20: stopped like Stop, one "Stopped."
+    # R20 (live test 2026-12-16): archiving a running session or removing the delegate sends
+    # a stop signal with dismissedAt set. It is a Stop press, so it takes the Stop path below.
+    stop = action == "prompted" and activity.get("signal") == "stop"
+    if sid and session.get("dismissedAt") and not stop:  # §5.1: never starts a turn
         # R17: never silent. One WARNING with the sid and action only, never content.
         log.warning("linear: %s on dismissed session %s: stopped, no turn", action, sid)
-        return [Interrupt(sid, dismissed=True)]
+        return [Interrupt(sid)]
 
     store = ctx.store
     issue = _d(session.get("issue"))
@@ -548,11 +551,11 @@ async def _delegate_change(
         gen = _delegation_generation(ticket, state_type or ticket.state_type)
         return [SetMode(issue_id, "delegated", gen), AwaitDelegation(issue_id, DELEGATION_WAIT_S)]
     if old == me and new != me:  # §6.4 un-delegated
-        # RET-308 §5.2: only sessions with a turn in flight or queued are stopped. Removing
-        # the delegate makes Linear dismiss the ticket's sessions (dismissedAt set, no
-        # session event: live test RET-321), so they stop as dismissed: no reply (R19).
+        # RET-308 §5.2: only sessions with a turn in flight or queued are stopped, like Stop
+        # (one "Stopped."; R20). Linear also dismisses them and sends a stop signal ~0.5 s
+        # later (live test 2026-12-16); the turn engine answers that second stop no more.
         interrupts: list[Decision] = [
-            Interrupt(s.agent_session_id, only_if_busy=True, dismissed=True)
+            Interrupt(s.agent_session_id, only_if_busy=True)
             for s in ctx.store.sessions_for_issue(issue_id)
         ]
         return interrupts + [SetMode(issue_id, "untouched", ticket.generation)]

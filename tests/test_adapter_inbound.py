@@ -499,10 +499,10 @@ async def test_undelegation_of_idle_session_posts_nothing(env):
     assert len(client.activities) == n_acts  # no "Stopped."
 
 
-async def test_undelegation_of_busy_session_stops_it_silently(env):
-    """Live test (RET-321): removing the delegate makes Linear set dismissedAt on the
-    ticket's sessions and sends only the issue update, so un-delegation is the dismissal:
-    the run stops and nothing, not even "Stopped.", is posted (RET-308 §5.2, ruling R19)."""
+async def test_undelegation_of_busy_session_answers_one_stopped(env):
+    """Live test (2026-12-16): removing the delegate dismisses the ticket's sessions and
+    Linear holds a running one in ``stopping`` until the agent posts, so un-delegation
+    stops it like Stop, with exactly one "Stopped." (RET-308 §5.2, ruling R20)."""
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
     n = len(client.activities)
@@ -512,38 +512,49 @@ async def test_undelegation_of_busy_session_stops_it_silently(env):
                  metadata={"notify": True})
     await complete(a, gw.events[0], ProcessingOutcome.CANCELLED)
     await a.wait_idle()
-    assert client.activities[n:] == []
+    assert [(s, c) for s, c, *_ in client.activities[n:]] == [
+        (D_SID, {"type": "response", "body": "Stopped."})]
     assert not a.turns.has_work(D_SID)
 
 
-async def test_dismissal_of_unknown_session_is_quiet(env):
+async def test_dismissal_of_unknown_session_answers_once(env):
+    """R20: a dismissal event is a plain stop: no turn, one "Stopped." so Linear can end it."""
     a, client, gw, store, order = env
     await deliver(a, dismissal("never-seen", "issue-never-seen"))
     await a.wait_idle()
-    assert gw.events == [] and client.activities == []
+    assert gw.events == []
+    assert [(s, c) for s, c, *_ in client.activities] == [
+        ("never-seen", {"type": "response", "body": "Stopped."})]
 
 
-async def test_dismissal_of_idle_session_posts_nothing(env):
+async def test_dismissal_of_idle_session_answers_once(env):
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
     await complete(a, gw.events[0])
     n_acts = len(client.activities)
     await deliver(a, dismissal())
-    assert len(client.activities) == n_acts
+    await a.wait_idle()
+    assert [c.get("body") for s, c, *_ in client.activities[n_acts:]] == ["Stopped."]
 
 
-async def test_new_turn_clears_dismissal(env):
-    """A dismissed session that is prompted again (no dismissedAt) answers /stop again."""
+async def test_new_turn_clears_the_stopped_mark(env):
+    """R20 double-stop guard: a stop that was answered silences a repeat stop only until the
+    session gets a new turn; after that a stop on the idle session is answered again."""
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
     await complete(a, gw.events[0])
-    await deliver(a, dismissal())
-    assert D_SID in a.outbound.dismissed
-    await deliver(a, prompted(D_SID, D_ISSUE, "again", "act-2"))
-    assert D_SID not in a.outbound.dismissed
     n = len(client.activities)
-    await deliver(a, prompted(D_SID, D_ISSUE, "", "act-stop", signal="stop"))
-    await complete(a, gw.events[-2], ProcessingOutcome.CANCELLED)
+    await deliver(a, prompted(D_SID, D_ISSUE, "", "act-stop-1", signal="stop"))
+    await deliver(a, prompted(D_SID, D_ISSUE, "", "act-stop-2", signal="stop"))
+    await a.wait_idle()
+    assert [c.get("body") for s, c, *_ in client.activities[n:]] == ["Stopped."]
+    await deliver(a, prompted(D_SID, D_ISSUE, "again", "act-2"))
+    await a.send(f"{D_ISSUE}:1", "answer", reply_to=gw.events[-1].message_id,
+                 metadata={"notify": True})
+    await complete(a, gw.events[-1])
+    n = len(client.activities)
+    await deliver(a, prompted(D_SID, D_ISSUE, "", "act-stop-3", signal="stop"))
+    await a.wait_idle()
     assert [c.get("body") for s, c, *_ in client.activities[n:]] == ["Stopped."]
 
 

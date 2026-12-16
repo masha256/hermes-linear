@@ -69,15 +69,13 @@ class ResolveControl:
 
 @dataclass(frozen=True)
 class Interrupt:
-    """Stop the running turn of an agent session.
+    """Stop the running turn of an agent session, like Linear's Stop (one "Stopped.").
 
-    ``dismissed``: the session was dismissed in Linear; stop without any "Stopped." reply.
     ``only_if_busy``: un-delegation; skipped when the session has nothing in flight or
     queued (the adapter checks the engine, the router can't).
     """
 
     agent_session_id: str
-    dismissed: bool = False
     only_if_busy: bool = False
 
 

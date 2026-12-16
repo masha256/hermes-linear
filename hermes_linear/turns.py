@@ -42,6 +42,7 @@ TURN_FAILED_TEXT = "Hermes could not start this turn. Please try again."
 RELEASE_RETRY_S = 0.05  # re-check interval while the base still holds the session guard
 RELEASE_MAX_TRIES = 200
 DRAIN_DEADLINE_S = 30.0  # a key still draining this long after complete() is released anyway
+STOPPED_REMEMBER = 1024  # bound of ``TurnEngine.stopped`` (oldest dropped first)
 
 Key = tuple[str, Optional[str]]  # (hermes chat_id, thread_id) == one Hermes session
 Post = Callable[..., Awaitable[Any]]  # (agent_session_id, content, **writer kwargs)
@@ -135,6 +136,8 @@ class TurnEngine:
         self.closing = False  # disconnect in progress: nothing is released any more
         self.last_outcome: dict[Key, ProcessingOutcome] = {}
         self.stop_message_ids: dict[str, str] = {}  # synthesized stop message_id -> agent session
+        # R20: agent sessions stopped since their last turn (insertion-ordered, capped).
+        self.stopped: dict[str, None] = {}
         self._unadmitted_logged = False
 
     # ------------------------------------------------------------ accessors (T12)
@@ -183,6 +186,7 @@ class TurnEngine:
         self.inflight.clear()
         self.last_outcome.clear()
         self.stop_message_ids.clear()
+        self.stopped.clear()
         self.closing = False  # ready for a reconnect
 
     # ------------------------------------------------------------ queue
@@ -204,6 +208,7 @@ class TurnEngine:
         ack = self._spawn(self._post_ack(d.agent_session_id, renderer.thought(text),
                                          ephemeral=True))
         mid = make_message_id(d.agent_session_id, d.activity_id)
+        self.stopped.pop(d.agent_session_id, None)  # a new turn: its stops are answered again
         self.queues.setdefault(key, deque()).append(Turn(d, mid, human, ack=ack))
         self._release_next(key)
         return ack
@@ -416,11 +421,14 @@ class TurnEngine:
 
     # ------------------------------------------------------------ stop (Q6)
 
-    def interrupt(self, agent_session_id: str, *, dismissed: bool = False) -> None:
+    def interrupt(self, agent_session_id: str) -> None:
         """Drop the session's queued turns; stop its in-flight turn. Never awaits Linear.
 
-        ``dismissed`` (RET-308 §5.1): nothing is posted on the idle path; the gateway-stop
-        path is silenced by ``Outbound.dismissed``, which the caller sets first."""
+        R20 double stop: a session stopped once (un-delegation's stop, then Linear's own stop
+        signal for the same dismissal ~0.5 s later; or Stop twice) gets one "Stopped.". The
+        session is marked ``stopped`` here; while marked, an idle stop posts nothing. A new
+        turn (``enqueue``) clears the mark, so a later Stop on an idle session is answered."""
+        had_work = self.has_work(agent_session_id)
         for key in list(self.queues):
             queue = self.queues[key]
             for t in queue:
@@ -444,7 +452,13 @@ class TurnEngine:
                 self._free(key, turn)
         # Design decision: a stop in thread B while thread A's turn runs in the shared ticket
         # session only drops B's queued turns. Otherwise Linear would hang in "stopping".
-        if not gateway_stop and not dismissed:
+        if not had_work and agent_session_id in self.stopped:
+            log.debug("linear: stop for %s: already stopped and answered", agent_session_id)
+            return
+        self.stopped[agent_session_id] = None
+        while len(self.stopped) > STOPPED_REMEMBER:
+            del self.stopped[next(iter(self.stopped))]
+        if not gateway_stop:
             self._spawn(self._post_response(agent_session_id, renderer.response(STOPPED_TEXT),
                                             timeout_s=ACK_TIMEOUT_S))
 

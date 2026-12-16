@@ -223,7 +223,6 @@ class Outbound:
         self.url_set = _Bounded()  # agent sessions whose link was set
         self.retired_stops = _Bounded()  # synthesized stop ids already handled
         self.stop_skipped = _Bounded()  # stopped turn mids whose Stopped. a response replaced
-        self.dismissed = _Bounded()  # agent sessions dismissed in Linear: stop without reply
         self.writes = _SessionWrites(lambda coro: self.a._spawn(coro))
         self.elicited: dict[str, dict[str, str]] = {}  # agent session -> {request id: turn mid}
 
@@ -248,8 +247,6 @@ class Outbound:
         writer = self.a._activity_writer
         if writer is None:
             return _done(False)
-        if self.drop_dismissed(sid, content):
-            return _done(True)
         if self._suppressed(sid, content, commentary=commentary):
             log.debug("linear: %s for session %s dropped (elicitation pending)",
                       content.get("type"), sid)
@@ -257,21 +254,7 @@ class Outbound:
         if commentary:
             kw["signal"] = "continue"
         self.typing_at.put(sid, self.clock())
-
-        async def write() -> bool:  # re-checked when the queued write runs
-            if self.drop_dismissed(sid, content):
-                return True
-            return await writer.post(sid, content, **kw)
-
-        return self.writes.submit(sid, write)
-
-    def drop_dismissed(self, sid: str, content: dict) -> bool:
-        """R15: True (and logged) while ``sid`` is dismissed in Linear: no activity at all is
-        posted to it until a new turn clears the flag. Callers treat the drop as success."""
-        if sid not in self.dismissed:
-            return False
-        log.debug("linear: %s for dismissed session %s dropped", content.get("type"), sid)
-        return True
+        return self.writes.submit(sid, lambda: writer.post(sid, content, **kw))
 
     def _suppressed(self, sid: str, content: dict, *, commentary: bool = False) -> bool:
         """True while an elicitation of ``sid`` is pending: a thought, action or commentary
@@ -297,8 +280,6 @@ class Outbound:
         return pending
 
     def _respond(self, sid: str, content: dict, **kw) -> asyncio.Future:
-        if self.drop_dismissed(sid, content):  # _post_response re-checks when it runs
-            return _done(True)
         self.typing_at.put(sid, self.clock())
         return self.writes.submit(sid, lambda: self.a._post_response(sid, content, **kw))
 
@@ -452,8 +433,6 @@ class Outbound:
             self.stop_skipped.add(mid)  # answered, unless that response write fails
             return
         self.responded.add(mid)
-        if sid in self.dismissed:  # RET-308 §5.1: answered, but nothing is posted
-            return
         self._respond(sid, renderer.response(STOPPED_TEXT), timeout_s=ACK_TIMEOUT_S)
 
     def turn_finished(self, found: tuple[Key, Turn] | None, outcome: ProcessingOutcome) -> None:

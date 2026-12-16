@@ -1,4 +1,4 @@
-"""RET-308 §5.3: every stop path ends with exactly one final response, or none for a dismissal.
+"""RET-308 §5.3: every stop path, a dismissal included (R20), ends with exactly one final response.
 
 A "final" response is a ``response`` activity without the ``continue`` signal (commentary,
 RET-308 T6, is a continue response and never counts). Each test also asserts that nothing
@@ -12,7 +12,9 @@ import copy
 
 import pytest
 
-from test_adapter_inbound import D_ISSUE, D_SID, DELEGATION, complete, deliver, prompted
+from test_adapter_inbound import (
+    D_ISSUE, D_SID, DELEGATION, complete, deliver, prompted, undelegated_event,
+)
 from test_adapter_outbound import (  # noqa: F401  (fixtures)
     D_CHAT, env, session_env, settle,
 )
@@ -28,10 +30,11 @@ def stop_event(sid=D_SID, activity="act-stop"):
     return prompted(sid, D_ISSUE, "", activity, mention=sid != D_SID, signal="stop")
 
 
-def dismissal(sid=D_SID):
-    ev = prompted(sid, D_ISSUE, "", "act-dismiss")
-    ev["action"] = "updated"
-    ev["agentSession"]["dismissedAt"] = "2026-12-14T10:00:00.000Z"
+def dismissal_stop(activity="act-dismiss"):
+    """What Linear sends when a running session is archived or its delegate removed (live
+    test 2026-12-16): a ``prompted`` stop signal, body "stop", with dismissedAt set."""
+    ev = prompted(D_SID, D_ISSUE, "stop", activity, signal="stop")
+    ev["agentSession"]["dismissedAt"] = "2026-12-16T10:00:00.000Z"
     return ev
 
 
@@ -185,10 +188,12 @@ async def test_path7_stop_races_final(env):
     assert_one_final(client, D_SID, "final", n)
 
 
-# 8. a dismissal: the run is stopped and nothing at all is posted.
+# 8. a dismissal (archive, or the delegate removed): Linear sends a stop signal with
+# dismissedAt set and holds the session in `stopping` until the agent posts. It is a Stop:
+# exactly one "Stopped." and nothing after it, in every state (R20, live test 2026-12-16).
 @pytest.mark.parametrize("state", ["handed_off", "never_completes", "preparing", "queued",
                                    "idle"])
-async def test_path8_dismissal_posts_nothing(env, monkeypatch, state):
+async def test_path8_dismissal_stop_answers_once(env, monkeypatch, state):
     a, client, gw, store, order = env
     monkeypatch.setattr(constants, "STOP_SETTLE_S", 0.05)
     if state == "preparing":
@@ -203,7 +208,7 @@ async def test_path8_dismissal_posts_nothing(env, monkeypatch, state):
         if state == "queued":
             await deliver(a, prompted(D_SID, D_ISSUE, "more", "act-2"))
     n = len(client.activities)
-    await deliver(a, dismissal())
+    await deliver(a, dismissal_stop())
     if state in ("handed_off", "queued"):
         assert gw.events[-1].text == "/stop"
         await a.send(D_CHAT, "⚡ Stopped.", reply_to=gw.events[-1].message_id,
@@ -211,48 +216,58 @@ async def test_path8_dismissal_posts_nothing(env, monkeypatch, state):
         await complete(a, gw.events[0], ProcessingOutcome.FAILURE)  # stop-induced
         await a.send(D_CHAT, "Sorry, I hit an error.")  # the base's anchorless error send
     await settle(a, 0.1)
-    assert session_acts(client, D_SID, n) == []
+    assert_one_final(client, D_SID, "Stopped.", n)
+    assert bodies_of(client, "error") == []
     assert not a.turns.has_work(D_SID)
     if state == "queued":
         assert [e.text for e in gw.events if e.text.endswith("more")] == []
 
 
-# 8b. R15: after a dismissal of a handed-off turn, the agent's own output racing the stop
-# (commentary, a final, a 'more' response, thoughts, actions, elicitations, errors, typing,
-# heartbeats) never reaches Linear.
-async def test_path8_agent_output_after_dismissal_posts_nothing(env):
+# 9. double stop (R20): un-delegation's own stop and Linear's stop signal ~0.5 s later both
+# reach the same busy session (in either order), or Stop arrives twice. The second stop may
+# land while the turn is still stopping or after it was answered: one "Stopped." either way.
+@pytest.mark.parametrize("second_after_answer", [False, True])
+@pytest.mark.parametrize("pair", ["undelegate_then_stop", "stop_then_undelegate",
+                                  "stop_then_stop"])
+async def test_path9_double_stop_answers_once(env, pair, second_after_answer):
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
     first = gw.events[0]
-    mid = first.message_id
     n = len(client.activities)
-    await deliver(a, dismissal())
+    one, two = {
+        "undelegate_then_stop": (undelegated_event(), dismissal_stop("act-stop-1")),
+        "stop_then_undelegate": (dismissal_stop("act-stop-1"), undelegated_event()),
+        "stop_then_stop": (stop_event(activity="act-stop-1"), stop_event(activity="act-stop-2")),
+    }[pair]
+
+    async def gateway_answers():
+        for stop in [e for e in gw.events if e.text == "/stop"]:
+            await a.send(D_CHAT, "⚡ Stopped.", reply_to=stop.message_id,
+                         metadata={"notify": True})
+        await complete(a, first, ProcessingOutcome.CANCELLED)
+        await settle(a, 0.05)
+
+    await deliver(a, one)
     assert gw.events[-1].text == "/stop"
-    stop_mid = gw.events[-1].message_id
-    sends = [
-        await a.send(D_CHAT, "commentary", metadata={
-            "thread_id": None, "reply_to_message_id": mid, "_interim_send": True}),
-        await a.send(D_CHAT, "final", reply_to=mid, metadata={"notify": True}),
-        await a.send(D_CHAT, "more", reply_to=mid, metadata={"notify": True}),
-    ]
-    assert all(r.success for r in sends), sends
-    a.outbound.typing(D_CHAT, META)
-    await a.outbound._post(D_SID, {"type": "thought", "body": "heartbeat"}, ephemeral=True)
-    await a.outbound._post(D_SID, {"type": "action", "action": "terminal", "parameter": "ls"})
-    await a.outbound._post(D_SID, {"type": "elicitation", "body": "Which?"})
-    await a.outbound._post(D_SID, {"type": "error", "body": "late error"})
-    await a.send(D_CHAT, "⚡ Stopped.", reply_to=stop_mid, metadata={"notify": True})
-    await complete(a, first, ProcessingOutcome.CANCELLED)
-    await settle(a, 0.1)
-    assert session_acts(client, D_SID, n) == []
+    if second_after_answer:
+        await gateway_answers()
+        assert finals(client, D_SID, n) == ["Stopped."]
+        await deliver(a, two)
+    else:
+        await deliver(a, two)
+        await gateway_answers()
+    await settle(a, 0.05)
+    assert_one_final(client, D_SID, "Stopped.", n)
+    assert bodies_of(client, "error") == []
+    assert not a.turns.has_work(D_SID)
 
 
-# R15: a new turn after the dismissal posts normally again.
+# A new turn after the dismissal posts normally again.
 async def test_new_turn_after_dismissal_posts_again(env):
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
     first = gw.events[0]
-    await deliver(a, dismissal())
+    await deliver(a, dismissal_stop())
     await complete(a, first, ProcessingOutcome.CANCELLED)
     await settle(a, 0.05)
     n = len(client.activities)

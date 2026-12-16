@@ -29,7 +29,7 @@ A presentation write never fails a tool call or a turn.
 | Q2 | Session title (`summary`) | Delegation sessions only: `<ID> · <ticket title>`, set once on the first turn and never rewritten. @mention sessions keep Linear's auto title. |
 | Q3 | When the PR goes on the session | When `linear_attach` links a PR, or when the attachment webhook delivers a PR on a delegated ticket. Either way, the plan's PR entry completes. |
 | Q4 | What `continue` is used for | Agent commentary only (Hermes interim assistant messages). Status lines stay ephemeral thoughts. |
-| Q5 | Dismissal and stop | (a) Detect dismissal, interrupt, and post no "Stopped."; log unhandled session actions at WARNING. (b) Un-delegation stops only sessions with a turn running or queued. (c) One test per stop path. |
+| Q5 | Dismissal and stop | (a) Detect dismissal and stop it like Stop, with one "Stopped." (ruling R20; was: interrupt, and post no "Stopped."); log unhandled session actions at WARNING. (b) Un-delegation stops only sessions with a turn running or queued. (c) One test per stop path. |
 | S1+ | Select options longer than 256 characters (found in this thread) | A separate task in this ticket: numbered short values, full choices in the body, and the answer maps back to the full choice. |
 
 Rulings during implementation (each amends or settles the section named; the original
@@ -47,13 +47,14 @@ wording is kept in parentheses there):
 | R9 | §3.1 | An attach also links the attached issue's build session when that isn't the turn's session. |
 | R10 | §3.1 | A different ticket's superpowers build gets its own rebuild request. |
 | R11 | §4 | Commentary = `_interim_send` and resolved via `reply_to_message_id`. |
-| R13 | §5.1 | A new turn clears the dismissed flag. |
-| R14 | §5.1 | Another session action interrupts only with `dismissedAt` set (replaces "any other action"). |
-| R15 | §5.1 | No activities (replies, thoughts, actions, errors, questions) are posted to a dismissed session until a new turn; title, checklist and link updates still go out. |
+| R13 | §5.1 | **Withdrawn by R20** (no dismissed flag any more). Was: a new turn clears the dismissed flag. |
+| R14 | §5.1 | Another session action interrupts only with `dismissedAt` set (replaces "any other action"). Amended by R20: that interrupt is a plain stop, answered with one "Stopped.". |
+| R15 | §5.1 | **Withdrawn by R20** (nothing is dropped). Was: no activities (replies, thoughts, actions, errors, questions) are posted to a dismissed session until a new turn; title, checklist and link updates still go out. |
 | R16 | §1.1, §1.2, §3.1 | A PR attach never marks a session; it rebuilds only sessions already marked (amends R6 for the attach). |
-| R17 | §5.1 | A `created`/`prompted` event on a session whose `dismissedAt` is set still interrupts (no turn), and logs one WARNING with the sid and action, no content. |
-| R19 | §5.2 | Un-delegation is Linear's dismissal (live test: delegate removal sets `dismissedAt`, sends only the issue update). A busy session stops as dismissed, with no "Stopped." reply. The §5.1 dismissal-event path stays as a fallback. |
+| R17 | §5.1 | A `created`/`prompted` event on a session whose `dismissedAt` is set still interrupts (no turn), and logs one WARNING with the sid and action, no content. Amended by R20: a `prompted` stop signal is exempt (it takes the Stop path), and the interrupt is a plain stop. |
+| R19 | §5.2 | **Withdrawn by R20** (its silent stop left live sessions stuck in `stopping`). Was: un-delegation is Linear's dismissal (live test: delegate removal sets `dismissedAt`, sends only the issue update). A busy session stops as dismissed, with no "Stopped." reply. The §5.1 dismissal-event path stays as a fallback. |
 | R18 | §1.2 | Linear clears a session's plan when a human prompts it (live test, RET-321), so every turn on a superpowers session requests a rebuild. A failed request logs one WARNING and never fails the turn. |
+| R20 | §5.1, §5.2, §5.3 | Live test 2026-12-16 (§9): a dismissed busy session stops exactly like a Stop press, with one "Stopped." and nothing after it, because Linear holds it in `stopping` until the agent posts. The silent-dismissal machinery is removed (`Interrupt.dismissed`, `Outbound.dismissed`/`drop_dismissed`, `turns.interrupt(dismissed=)`). A `prompted` stop signal takes the Stop path even with `dismissedAt` set. Un-delegation still stops only busy sessions. A session stopped once is not answered again until its next turn (double stop). |
 
 ## Facts measured before the design (2026-12-14, on this session `2b23d741…`)
 
@@ -241,9 +242,14 @@ a denied actor gets neither the link nor the context.
 
 ### 5.1 Dismissal
 
+- Router: a `prompted` event whose activity has `signal: "stop"` takes the Stop path
+  (`Interrupt(sid)`, one "Stopped.") even when `agentSession.dismissedAt` is set; it is
+  checked before the `dismissedAt` rule below. That is what Linear sends when a running
+  session is archived or its delegate removed (live test 2026-12-16, §9; ruling R20).
 - Router: an `AgentSessionEvent` whose action is not `created` or `prompted` becomes
-  `Interrupt(sid, dismissed=True)` only when its `agentSession.dismissedAt` is set;
-  otherwise it is logged and ignored. A `created` or `prompted` event with `dismissedAt`
+  `Interrupt(sid)` only when its `agentSession.dismissedAt` is set (ruling R20; was:
+  `Interrupt(sid, dismissed=True)`); otherwise it is logged and ignored. A `created` or
+  non-stop `prompted` event with `dismissedAt`
   set interrupts instead of starting a turn, and logs one WARNING with the sid and the
   action, no content (ruling R17), so a prompt on a session Linear still marks dismissed
   is stopped, never silently. A self-stop on the app's own presentation writes
@@ -254,22 +260,25 @@ a denied actor gets neither the link nor the context.
 - Unhandled actions are logged at WARNING: the action, plus the sorted top-level keys of
   `agentSession` and `agentActivity`. No content is logged. This shows what Linear
   really sends on the live test.
-- `Interrupt.dismissed` (default `False`): the adapter drops the session's pending
-  questions and calls `turns.interrupt(sid, dismissed=True)`. That drops the queue and
-  stops the in-flight run as today, but posts no "Stopped." response, neither from the
-  idle path (`turns.py` today) nor from `Outbound._answer_stopped` after the gateway's
-  stop. A `dismissed` set on `Outbound`, keyed by agent session, suppresses both. The
-  stopped turn is still marked answered, so no fallback or error activity follows.
-- While a session is in that set, no activities (replies, thoughts, actions, errors,
-  questions) are posted to it: each thought, action, commentary, response, error and
-  elicitation is dropped with a DEBUG log. Title, checklist and link updates still go out
-  (added during implementation, ruling R15; was: "nothing at all is posted to it").
-- A new turn of the session (a later prompt) clears the flag, so a re-prompted session
-  gets "Stopped." again on a later stop (added during implementation, ruling R13). A
-  prompt whose session still has `dismissedAt` set starts no turn, so it does not clear
-  the flag; it is stopped and logged (ruling R17).
+- A dismissal stops exactly like a Stop press: the adapter drops the session's pending
+  questions and calls `turns.interrupt(sid)`, which drops the queue, stops the in-flight
+  run and ends with exactly one "Stopped." and nothing after it. Linear keeps a dismissed
+  running session in `stopping` until the agent posts an activity, and that reply moves it
+  to `complete` (ruling R20; was: "`Interrupt.dismissed` (default `False`): the adapter
+  drops the session's pending questions and calls `turns.interrupt(sid, dismissed=True)`.
+  That drops the queue and stops the in-flight run as today, but posts no \"Stopped.\"
+  response, neither from the idle path nor from `Outbound._answer_stopped` after the
+  gateway's stop. A `dismissed` set on `Outbound`, keyed by agent session, suppresses
+  both. While a session is in that set, no activities are posted to it (ruling R15); a
+  new turn clears the flag (ruling R13)"). The silent machinery is removed.
+- Double stop (ruling R20): `TurnEngine.interrupt` marks the session `stopped`; while it
+  is marked and has nothing in flight or queued, another stop posts nothing. A second stop
+  while the turn is still stopping sends another `/stop`, and the turn is still answered
+  once (`_retire_stops`). `TurnEngine.enqueue` clears the mark, so a Stop on an idle
+  session that was not just stopped still gets its "Stopped." (§5.3 path 4).
 - A dismissal that removes the delegate also arrives as the delegate-removed Issue
-  update (§5.2). Both paths may run; the second finds nothing in flight or queued.
+  update (§5.2), about 0.5 s before the stop signal. Both paths run; the session is
+  answered once.
 
 ### 5.2 Un-delegation
 
@@ -277,14 +286,18 @@ a denied actor gets neither the link nor the context.
 sessions that have a turn in flight or queued (`TurnEngine.has_work(sid)`). Old, finished
 sessions get nothing. Today every one of them gets "Stopped.". The decision list is still
 built in the router; the adapter checks the engine when it handles the decision, because
-the router doesn't see the engine. Concretely: `Interrupt(sid, only_if_busy=True,
-dismissed=True)`, and the adapter skips it when `not turns.has_work(sid)`.
+the router doesn't see the engine. Concretely: `Interrupt(sid, only_if_busy=True)` (ruling
+R20; was: `Interrupt(sid, only_if_busy=True, dismissed=True)`), and the adapter skips it
+when `not turns.has_work(sid)`.
 
-Removing the delegate is how Linear dismisses sessions: the live test (RET-321) showed
-`dismissedAt` set on the ticket's sessions within a second of the delegate removal, and
-the only webhook was that issue update. No agent session event arrives, and the UI has no
-separate Dismiss action. So a busy session stops as dismissed: no "Stopped.", nothing
-posted until a new turn (ruling R19; was: a busy session stops with "Stopped.").
+Removing the delegate is how Linear dismisses sessions: `dismissedAt` is set on the
+ticket's sessions within a second of the delegate removal (live test RET-321). The live
+test of 2026-12-16 (§9) showed that Linear also sends a `prompted` stop signal for a
+running session and keeps it in `stopping` until the agent posts. So a busy session stops
+like Stop, with one "Stopped." (ruling R20; was: "So a busy session stops as dismissed: no
+\"Stopped.\", nothing posted until a new turn", ruling R19, which itself replaced "a busy
+session stops with \"Stopped.\""). Linear's stop signal arrives about 0.5 s after the
+Issue update; the double-stop rule in §5.1 answers the session once.
 
 ### 5.3 Stop paths (tests only, unless a test finds a bug)
 
@@ -301,7 +314,10 @@ response on the stopped session and no later activity:
    dropped and B gets "Stopped."; A keeps running.
 7. A stop that races the turn's own final response → exactly one response (the final),
    no second "Stopped." (`stop_skipped`).
-8. A dismissal (§5.1) → no response at all.
+8. A dismissal (§5.1: a stop signal with `dismissedAt` set) → exactly one "Stopped.", in
+   every state (ruling R20; was: no response at all).
+9. A double stop on a busy session (un-delegation then the stop signal, the reverse, or
+   Stop twice; the second before or after the answer) → exactly one "Stopped." (R20).
 
 ## 6. Select options over 256 characters
 
@@ -348,9 +364,10 @@ response on the stopped session and no later activity:
    PR URL: the session shows "Pull request" and the plan's PR entry completes.
 3. A turn with commentary: the commentary shows as replies, and the session stays
    active until the final.
-4. Dismiss the delegation session: no "Stopped.", the run ends, and gateway.log shows
-   whatever session action arrived. Un-delegate a ticket with old finished sessions: no
-   "Stopped." on them.
+4. Dismiss the delegation session while it runs: one "Stopped.", the run ends and the
+   session reaches `complete` (ruling R20; was: no "Stopped.", the run ends), and
+   gateway.log shows whatever session action arrived. Un-delegate a ticket with old
+   finished sessions: no "Stopped." on them.
 5. @mention Neo on another ticket, then dismiss that session. Record what arrives.
 6. A clarify with a 300-character option renders as a select, and the answer maps back.
 
@@ -369,6 +386,15 @@ response on the stopped session and no later activity:
   plugin skill, matched by suffix), and the result is JSON with `success` (§1.1, ruling R8).
 - Select answers arrive as the chosen option's value in the `prompted` body, which the §6
   mapping relies on. The live test (§8.1 step 6) confirms the exact echo.
+- Dismissal (live test 2026-12-16, Linear production; ruling R20): archiving a running
+  session in the UI, and removing the app as the issue's delegate while a turn runs, do
+  the same things. Linear sets the session's `dismissedAt` and sends an
+  `AgentSessionEvent` `action: "prompted"` whose `agentActivity` has `signal: "stop"`
+  and body "stop", with `agentSession.dismissedAt` set. Linear then keeps the session in
+  status `stopping` (no `endedAt`) until the agent posts an activity; a plain response
+  "Stopped." moves it to `complete`. Delegate removal also sends the Issue update webhook
+  (delegate removed), which reaches `_delegate_change` about 0.5 s before the stop
+  prompt. The silent stop (R13, R15, R19) left both live sessions stuck in `stopping`.
 
 ## Out of scope
 

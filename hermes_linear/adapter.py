@@ -539,9 +539,7 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 return  # RET-308 §5.2: an idle session gets no "Stopped."
             # Drop pending questions first: the stop's own response must not re-post them.
             self.opener.drop_pending(self._session_controls(sid))
-            if d.dismissed:  # §5.1: before interrupting, so the gateway-stop path sees it
-                self.outbound.dismissed.add(sid)
-            self.turns.interrupt(sid, dismissed=d.dismissed)
+            self.turns.interrupt(sid)
         elif isinstance(d, Refuse):
             await self._post_ack(d.agent_session_id, renderer.error(d.text))
         elif isinstance(d, Reply):
@@ -594,8 +592,6 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _enqueue_turn(self, d: StartTurn, *, human: bool = False) -> asyncio.Task:
         self.opener.cancel_delegation_timer(d.issue_id)
-        # A session prompted again after a dismissal is live again: its stops are answered.
-        self.outbound.dismissed.pop(d.agent_session_id, None)
         task = self.turns.enqueue(d, human=human)
         self._restore_plan(d.agent_session_id, d.issue_id)
         return task
@@ -613,13 +609,9 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         type(exc).__name__)
 
     async def _post_ack(self, sid: str, content: dict, **kw) -> bool:
-        if self.outbound.drop_dismissed(sid, content):  # R15: success, nothing posted
-            return True
         return bool(self._ack_writer) and await self._ack_writer.post(sid, content, **kw)
 
     async def _post_response(self, sid: str, content: dict, **kw) -> bool:
-        if self.outbound.drop_dismissed(sid, content):  # R15: success, nothing posted
-            return True
         return bool(self._writer) and await self._writer.post(sid, content, **kw)
 
     def _base_session_key(self, event: MessageEvent) -> str | None:
