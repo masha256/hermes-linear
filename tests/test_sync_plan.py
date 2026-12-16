@@ -268,6 +268,15 @@ def test_plan_part():
     assert before == "Above.\n\n" and part == OLD_PLAN_PART
 
 
+def test_same_description_ignores_bracketed_link_targets():
+    """Linear stores ``[t](rel/path.md)`` as ``[t](<rel/path.md>)`` (RET-337 live): the
+    compare must not see a change, or every plan sync outside a git repo rewrites."""
+    new = "x\n\n**Plan:** [P](https://l/d) · source [a/plan.md @ uncommitted](a/plan.md)"
+    stored = new.replace("](a/plan.md)", "](<a/plan.md>)")
+    assert sync.same_description(stored, new)
+    assert not sync.same_description(stored, new.replace("](a/plan.md)", "](b/plan.md)"))
+
+
 def test_fit_plan_part_cuts_only_the_summary():
     full = sync.plan_part("Sum.", "src")
     assert sync.fit_plan_part("Sum.", "src", 10**6) == full

@@ -122,11 +122,16 @@ UPDATE_FIELDS = {"title", "description", "stateId", "addedLabelIds", "removedLab
 
 
 _BULLET_RE = re.compile(r"^(\s*)- ", re.MULTILINE)
+#: A link whose target has no URL scheme; Linear stores it as ``](<target>)`` (seen live
+#: in RET-325 on a plan source link outside a git repo; ``https://`` targets stay bare).
+_RELATIVE_LINK_RE = re.compile(r"\]\((?![a-z][a-z0-9+.-]*:|<)([^)\s]+)\)")
 
 
 def normalize_markdown(text: str) -> str:
-    """Probe P8's description normalization: ``- x`` -> ``* x``, blank line before lists."""
+    """Probe P8's description normalization: ``- x`` -> ``* x``, blank line before lists,
+    and a scheme-less link target wrapped in ``<…>`` (RET-325)."""
     out: list[str] = []
+    text = _RELATIVE_LINK_RE.sub(r"](<\1>)", text)
     for line in _BULLET_RE.sub(r"\1* ", text).split("\n"):
         is_item = line.lstrip().startswith("* ")
         prev = out[-1] if out else ""

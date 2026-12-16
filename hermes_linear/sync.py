@@ -371,6 +371,9 @@ _H1_RE = re.compile(r"^# (.*)$")
 #: A ``---`` bar ending ``text`` (blank lines after it allowed: Linear inserts one on save).
 _BAR_BEFORE_RE = re.compile(r"(?:^|(?<=\n))[ \t]*-{3,}[ \t]*\n(?:[ \t]*\n)*[ \t]*\Z")
 _LIST_ITEM_RE = re.compile(r"^(\s*)[-*+] ")
+#: ``](<target>)``: Linear wraps a scheme-less link target in angle brackets on save
+#: (seen live on RET-337, RET-325); ``_markdown_key`` unwraps it on both sides.
+_BRACKETED_LINK_RE = re.compile(r"\]\(<([^<>\s]*)>\)")
 
 
 #: Title prefixes of the documents the sync tools write (``doc_title``) and find again;
@@ -486,10 +489,12 @@ def fit_plan_part(summary: str, source: str, units: int) -> str:
 
 
 def _markdown_key(text: str | None) -> str:
-    """``text`` with Linear's description normalizations undone on both sides (probe P8
-    and RET-148: list bullets, blank lines, ``_x_`` -> ``*x*``, trailing spaces)."""
+    """``text`` with Linear's description normalizations undone on both sides (probe P8,
+    RET-148 and RET-325: list bullets, blank lines, ``_x_`` -> ``*x*``, trailing spaces,
+    ``](<target>)`` -> ``](target)``)."""
+    text = _BRACKETED_LINK_RE.sub(r"](\1)", (text or "").replace("\r\n", "\n"))
     lines = (_LIST_ITEM_RE.sub(r"\1* ", ln.rstrip()).replace("_", "*")
-             for ln in (text or "").replace("\r\n", "\n").split("\n"))
+             for ln in text.split("\n"))
     return "\n".join(ln for ln in lines if ln)
 
 
