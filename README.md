@@ -66,7 +66,7 @@ A write outside the ticket asks first, with **Allow once** / **Deny**:
 | Reply in the agent's thread | The reply is the next turn in the ticket's session. |
 | Comment on a delegated ticket without @mentioning the agent | The agent doesn't wake up. It sees the comment in a "Since your last turn" summary on its next turn. |
 | Edit the ticket or its project | Same as a plain comment: recorded, then summarized on the next turn. |
-| Comment on, edit or @mention the agent in a document | If the document is on a delegated ticket or the agent made it from one, that ticket's next turn sees it. An @mention also gets a short reply in its thread, because Linear can't open a session there. See [Documents](#documents). |
+| Comment on, edit or @mention the agent in a document | If the document is on a delegated ticket or the agent made it from one, that ticket's next turn sees it. An @mention from an allowed user also gets a short reply in its thread, because Linear can't open a session there. See [Documents](#documents). |
 | @mention the agent in another thread on a delegated ticket | The agent answers there, in the same ticket session. |
 | @mention the agent on a ticket that isn't delegated | A one-off session for that thread only. |
 | Chat with the agent with no ticket, from Workbench or scoped to a project or team | The chat gets its own session; each turn lists the issues and projects newly attached to it, and every Linear write asks first. Linear hasn't yet been seen sending these chats to outside apps, so this is built from the API schema and the first one is logged in full. |
@@ -162,7 +162,7 @@ The agent can write documents anywhere an app can, and it sees what people do in
 - `get` also shows where a document lives, its parent page and its pages.
 - Comments, replies, edits, renames, new documents and deletes reach the "Since your last turn" summary of the delegated ticket the document is on, and of the delegated ticket the agent made it from.
 - The agent answers in a document's comment thread with `linear_comment` (`id` is the document, `reply_to` the comment). It can't start a new inline comment, because Linear needs a text selection for that.
-- An @mention of the agent in a document comment gets one fixed reply in that thread: which ticket picks it up, or how to reach the agent when none does. The agent itself only sees the comment on that ticket's next turn.
+- An @mention of the agent in a document comment from an allowed user gets one fixed reply in that thread: which ticket picks it up, or how to reach the agent when none does. The agent itself only sees the comment on that ticket's next turn.
 
 ## Requirements
 
@@ -429,7 +429,8 @@ Two apps can live in the same Linear workspace. Each only acts on tickets delega
 
 - Default is **deny**: nobody can use the agent until you set `allowed_users` or `allow_all_users`.
 - Entries can be Linear user UUIDs, emails, or `*`. Display names are never matched.
-- A user who isn't allowed gets a short refusal in Linear and no agent turn runs. Their comments and edits are also **not** passed to the agent as context.
+- A user who isn't allowed gets a short refusal in Linear when they @mention or delegate to the agent on a ticket, and no agent turn runs. Their comments and edits are also **not** passed to the agent as context.
+- Document comments from a user who isn't allowed are ignored silently.
 - Bots and integrations (e.g. GitHub marking a ticket Done) are passed as context but never wake the agent.
 - Who may answer approval prompts follows Hermes's `approvals.approvers` setting (default: any allowed user).
 

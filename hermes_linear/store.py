@@ -662,11 +662,14 @@ class Store:
         # 1) Collapse duplicate (kind, field, project, document) groups, oldest
         #    group first, into one row: earliest ``old``, latest ``new``/actor/at,
         #    latest position. Keeping the group's MAX id is load-bearing for
-        #    consume watermarks: see ``pending_context_batch``.
+        #    consume watermarks: see ``pending_context_batch``. Document
+        #    comments, replies and mentions never merge (each is its own thread
+        #    item); only step 2 drops them.
         groups = self._all(
             "SELECT kind, field, project, document, MIN(id) AS first_id, MAX(id) AS last_id, "
             "COUNT(*) AS n FROM pending_context "
             "WHERE issue_id = ? AND consumed_by IS NULL "
+            "AND NOT (kind = 'document' AND field IN ('comment', 'reply', 'mention')) "
             "GROUP BY kind, field, project, document HAVING n > 1 ORDER BY first_id",
             (issue_id,),
         )

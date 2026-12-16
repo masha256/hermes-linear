@@ -122,6 +122,22 @@ def test_pending_cap_keeps_documents_apart(store):
         assert p.ref == docs[p.document]
 
 
+def test_pending_cap_never_merges_document_comments(store):
+    def doc(field, old=None, new=None, ref="slug", at="t"):
+        return ContextItem(issue_id="I1", kind="document", field=field, old=old, new=new,
+                           actor="u", at=at, document="Doc", ref=ref)
+
+    comments = [doc("comment", old="quote ONE", new="body one", ref="c1 on slug", at="t0"),
+                doc("comment", old="quote TWO", new="body two", ref="c2 on slug", at="t1")]
+    edits = [doc("edited", at=f"t{i + 2:04d}") for i in range(MAX_PENDING_ITEMS)]
+    store.add_context([*comments, *edits])
+    pending = store.pending_context("I1")
+    assert len(pending) <= MAX_PENDING_ITEMS
+    kept = [(p.old, p.new, p.ref) for p in pending if p.field == "comment"]
+    assert kept == [("quote ONE", "body one", "c1 on slug"),
+                    ("quote TWO", "body two", "c2 on slug")]
+
+
 def test_pending_cap_per_ticket(store):
     store.add_context([_item(issue="I2")])
     store.add_context([_item(field=f"f{i}") for i in range(250)])
