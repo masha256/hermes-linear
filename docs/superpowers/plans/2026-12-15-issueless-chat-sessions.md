@@ -114,7 +114,7 @@ Linear: RET-309
 ### Task 3: Guards — ticket-only paths skip chats — RET-332
 
 **Files:**
-- Modify: `hermes_linear/questions.py`, `hermes_linear/outbound.py` (around lines 586, 705, 851, 871–875), `hermes_linear/adapter.py` (around lines 575–615: `_restore_plan`, the controls fan-out, `LinkPR`), `hermes_linear/turns.py` (`_hand_off`: pending context, snapshot, `_auto_start`). Also any extra reader that Task 1 Step 0 listed.
+- Modify: `hermes_linear/questions.py`, `hermes_linear/outbound.py` (around lines 586, 705, 851, 871–875), `hermes_linear/adapter.py` (around lines 575–615: `_restore_plan`, the controls fan-out, `LinkPR`; `_enqueue_turn`), `hermes_linear/turns.py` (`_hand_off`: pending context, snapshot, `_auto_start`), `hermes_linear/sessions_open.py` (`_start_answer_turn`, R2).
 - Test: `tests/test_pending_questions.py`, `tests/test_adapter_outbound.py`, `tests/test_adapter_carry.py` (or the file that holds the `_hand_off` tests; grep `pending_context_batch` in `tests/`).
 
 **Interfaces:**
@@ -126,8 +126,9 @@ Linear: RET-309
   - `test_outbound_chat_session_no_ticket_reads`: an agent response and a todo-tool `finish` event in a chat session never call `controls_for_issue(None)`, `mark_superpowers` or `plans.request`. The todo plan write still happens, keyed by session.
   - `test_hand_off_chat_skips_ticket_context`: a chat `StartTurn` with `first_turn=True` makes no `pending_context_batch`, `issue_snapshot` or auto-start call. The text handed to the gateway equals `d.text`.
   - `test_restore_plan_and_controls_skip_chat`: the adapter paths at `adapter.py` ~575–615 with a chat session row do nothing and don't raise.
+  - `test_answer_turn_in_chat` (Ruling R2): `sessions_open._start_answer_turn` for a `ResolveControl` on a chat session enqueues `StartTurn(issue_id=None, chat_id=router.chat_chat_id(sid), thread_id=None, text=router.chat_header(sid, author) + "\n\n" + body, first_turn=False)` instead of dropping it with "no session or ticket". The existing ticket behaviour is unchanged.
 - [ ] **Step 2: Run them, expect FAIL** (most raise on `None` today, or call the client).
-- [ ] **Step 3: Implement** each guard as an early return / skip when the issue id is `None`. Add no new behaviour.
+- [ ] **Step 3: Implement** each guard as an early return / skip when the issue id is `None`. Add no new behaviour, except the chat branch in `_start_answer_turn` (R2). In `adapter._enqueue_turn`, skip `cancel_delegation_timer` when `d.issue_id is None`.
 - [ ] **Step 4: Run the full suite, expect PASS.**
 - [ ] **Step 5: Commit** — `git commit -m "guards: ticket-only paths skip chat sessions (<sub-ticket ID>)"`.
 

@@ -116,6 +116,9 @@ ticket part, when it is `None`:
 - `adapter`: the `controls_for_issue` and `_restore_plan` paths, and `LinkPR`;
 - `turns._hand_off`: the pending-context digest, the issue snapshot and `_auto_start`. A chat runs
   §5 instead.
+- `sessions_open._start_answer_turn` (found in Task 1, ruling R2): the answer to a pending select
+  in a chat starts a chat turn (`chat:<sid>`, chat header) instead of being dropped for having no
+  ticket. `adapter._enqueue_turn` skips the delegation-timer cancel.
 
 The plan checklist from the agent's todo tool still works, because it is keyed by session.
 
