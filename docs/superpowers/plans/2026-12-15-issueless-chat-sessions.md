@@ -34,7 +34,7 @@ Linear: RET-309
 
 ---
 
-### Task 1: Store — `chat` sessions, nullable issue, `chat_context`
+### Task 1: Store — `chat` sessions, nullable issue, `chat_context` — RET-330
 
 **Files:**
 - Modify: `hermes_linear/store.py` (`_SCHEMA` sessions table, `SCHEMA_VERSION`, `Store.__init__` migration, `SessionRow`, `record_session`, new `chat_context` methods)
@@ -69,7 +69,7 @@ Linear: RET-309
 - [ ] **Step 4: Run `tests/test_store.py` and the full suite, expect PASS.**
 - [ ] **Step 5: Commit** — `git commit -m "store: chat sessions with no issue, chat_context table (<sub-ticket ID>)"`.
 
-### Task 2: Router, models and the chat key
+### Task 2: Router, models and the chat key — RET-331
 
 **Files:**
 - Modify: `hermes_linear/models.py` (`StartTurn.issue_id: str | None`), `hermes_linear/router.py` (`_agent_session_event`, new `chat_issue`, `chat_chat_id`, `chat_header`), `hermes_linear/agent_tools.py` (`_issue_of` → `router.chat_issue`), `hermes_linear/adapter.py` (`get_chat_info`)
@@ -111,7 +111,7 @@ Linear: RET-309
 - [ ] **Step 4: Run the full suite, expect PASS.** Existing tests that build `StartTurn` keep working, since the field only widens.
 - [ ] **Step 5: Commit** — `git commit -m "router: answer agent sessions with no issue as chats (<sub-ticket ID>)"`.
 
-### Task 3: Guards — ticket-only paths skip chats
+### Task 3: Guards — ticket-only paths skip chats — RET-332
 
 **Files:**
 - Modify: `hermes_linear/questions.py`, `hermes_linear/outbound.py` (around lines 586, 705, 851, 871–875), `hermes_linear/adapter.py` (around lines 575–615: `_restore_plan`, the controls fan-out, `LinkPR`), `hermes_linear/turns.py` (`_hand_off`: pending context, snapshot, `_auto_start`). Also any extra reader that Task 1 Step 0 listed.
@@ -131,7 +131,7 @@ Linear: RET-309
 - [ ] **Step 4: Run the full suite, expect PASS.**
 - [ ] **Step 5: Commit** — `git commit -m "guards: ticket-only paths skip chat sessions (<sub-ticket ID>)"`.
 
-### Task 4: Chat context block
+### Task 4: Chat context block — RET-333
 
 **Files:**
 - Create: `hermes_linear/chat_context.py` (pure: entry keys and rendering)
@@ -173,7 +173,7 @@ Linear: RET-309
 - [ ] **Step 5: Run the full suite, expect PASS.**
 - [ ] **Step 6: Commit** — `git commit -m "chat context: list attached issues and projects each turn (<sub-ticket ID>)"`.
 
-### Task 5: Tools in a chat — every write asks
+### Task 5: Tools in a chat — every write asks — RET-334
 
 **Files:**
 - Modify:
@@ -213,7 +213,7 @@ Linear: RET-309
 - [ ] **Step 4: Run the full suite, expect PASS** (the RET-148 outside tests unchanged), then `hermes plugins validate .`.
 - [ ] **Step 5: Commit** — `git commit -m "tools: in a chat every write asks; ticket-only tools refuse (<sub-ticket ID>)"`.
 
-### Task 6: Docs — README row and platform hint
+### Task 6: Docs — README row and platform hint — RET-335
 
 **Files:**
 - Modify: `README.md` (behaviour table after the "@mention the agent on a ticket that isn't delegated" row), `hermes_linear/plugin.py` (`PLATFORM_HINT`)
