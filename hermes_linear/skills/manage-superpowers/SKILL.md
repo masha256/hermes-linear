@@ -102,7 +102,7 @@ the ticket thread (comments on documents don't reach the session). Each change: 
 **Plan.** Load `superpowers:writing-plans`. Header `Linear: <ID>`; task headings `### Task N: <name>`.
 Commit, then `linear_sync_plan` (absolute path; `summary` as for the spec, plus the task count and
 execution method). It makes a `T<n> · <name>` sub-ticket per task (description: its section), puts
-the file in a `Plan:` document, the task list under the description's `---` bar and the IDs into the
+the file in a `Plan:` document, the summary under the description's `---` bar and the IDs into the
 headings (`### Task N: <name> — <ID>`); humans' and Done tickets are untouched. By result:
 `file_changed: true` → commit the plan; `file_conflict: true` → changed mid-sync: re-read, re-sync;
 `file_error` → IDs not written, fix and re-sync. Approval: one select (review reads the `Plan:`

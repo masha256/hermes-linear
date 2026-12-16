@@ -334,11 +334,14 @@ survive Linear's markdown normalization, probe P8):
 <plan summary>
 
 **Plan:** [Plan: <H1>](<doc url>) · source [<path> @ <commit>](<link>)
-
-**Tasks:**
-- T1 · <name> — RET-n
-- …
 ```
+
+**Amended by RET-325** (Mike: the list repeated the sub-issues panel right below it): the
+plan part ends with the source line. ~~It was followed by `**Tasks:**` and one
+`- T<n> · <name> — <ID>` line per task.~~ The sub-tickets, the `Plan:` document and the IDs
+in the plan file's headings carry the task list. A plan part in the old layout is replaced
+whole on its next plan sync (the plan part runs from its bar to the end), so its list goes
+then; descriptions whose plan is never synced again keep it.
 
 `<commit>` is `uncommitted` when `source_info` has none (as the footer says today).
 
@@ -357,11 +360,11 @@ survive Linear's markdown normalization, probe P8):
   stay lost: Linear's issue history records only that the description changed.
 - **Plan sync:** the current description up to (excluding) its plan part, `rstrip()`ed;
   with no plan part yet, the whole current description. Then `\n\n` and the new plan part.
-  Task lines are written after the sub-tickets exist, so they carry the IDs.
 - Size: the spec part is bounded (summary ≤ 5,000 plus one source line). The **plan sync**
-  fits its own part into `SPEC_INLINE_MAX` (200,000) minus what precedes it, cutting the
-  task list first, then the summary. The spec sync never cuts the brief or the plan part (it
-  keeps both byte for byte); if Linear still refuses, its error is returned with `document_id`.
+  fits its own part into `SPEC_INLINE_MAX` (200,000) minus what precedes it by cutting the
+  summary (RET-325; ~~the task list first, then the summary~~). The spec sync never cuts
+  the brief or the plan part (it keeps both byte for byte); if Linear still refuses, its
+  error is returned with `document_id`.
 - The description is written only when it changed (compared after the same
   normalization the hash uses), so a no-op re-sync makes no issue update.
 
@@ -404,8 +407,8 @@ sync tools change to match.
   Writing it first would leave the IDs out and rewrite it on the next identical run. Order:
   lookup, sub-tickets, document, description, old comment. A failure after the sub-tickets
   returns `document_id` (when written) with `tasks` and `created`; a re-run adopts the
-  sub-tickets by title and finishes. The description cut (§6.3) keeps whole task lines and
-  ends the list with `- … <k> more tasks in the plan document`; only then is the summary cut.
+  sub-tickets by title and finishes. The description cut (§6.3) cuts only the summary
+  (RET-325 removed the task list and its `- … <k> more tasks` cut).
 - Settled (RET-165 probe in the test project, 2026-11-25): a `projectUpdateCreate` without
   `health` keeps the project's current health, and the new update itself reads back with
   that health. An update with `onTrack` on a project with no health, then one without

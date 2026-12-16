@@ -371,6 +371,9 @@ _H1_RE = re.compile(r"^# (.*)$")
 #: A ``---`` bar ending ``text`` (blank lines after it allowed: Linear inserts one on save).
 _BAR_BEFORE_RE = re.compile(r"(?:^|(?<=\n))[ \t]*-{3,}[ \t]*\n(?:[ \t]*\n)*[ \t]*\Z")
 _LIST_ITEM_RE = re.compile(r"^(\s*)[-*+] ")
+#: ``](<target>)``: Linear wraps a scheme-less link target in angle brackets on save
+#: (seen live on RET-337, RET-325); ``_markdown_key`` unwraps it on both sides.
+_BRACKETED_LINK_RE = re.compile(r"\]\(<([^<>\s]*)>\)")
 
 
 #: Title prefixes of the documents the sync tools write (``doc_title``) and find again;
@@ -467,61 +470,31 @@ def with_spec_part(current: str | None, part: str) -> str:
     return f"{new}\n\n{plan}" if plan else new
 
 
-def _task_line(t: PlanTask, tickets: dict[int, str]) -> str:
-    ident = tickets.get(t.number)
-    return f"- {task_title(t)}" + (f" — {ident}" if ident else "")
-
-
-def _plan_part(summary: str, source: str, lines: str) -> str:
-    return f"---\n{PLAN_PART_MARKER}\n{summary}\n\n{source}\n\n**Tasks:**\n\n{lines}"
-
-
-def _more_tasks(n: int) -> str:
-    return f"- … {n} more tasks in the plan document"
-
-
-def plan_part(summary: str, source: str, tasks: list[PlanTask],
-              tickets: dict[int, str]) -> str:
+def plan_part(summary: str, source: str) -> str:
     """The description's plan part (spec §6.3): a ``---`` bar, ``PLAN_PART_MARKER``, the
-    summary, the source line, then ``**Tasks:**`` and one ``- T<n> · <name> — <ID>`` line
-    per task (no `` — <ID>`` for a task without a ticket)."""
-    return _plan_part(summary, source, "\n".join(_task_line(t, tickets) for t in tasks))
+    summary, then the source line. No task list (RET-325): the sub-issues panel, the
+    ``Plan:`` document and the plan file's headings already carry it."""
+    return f"---\n{PLAN_PART_MARKER}\n{summary}\n\n{source}"
 
 
-def fit_plan_part(summary: str, source: str, tasks: list[PlanTask], tickets: dict[int, str],
-                  units: int) -> str:
-    """``plan_part`` cut to at most ``units`` UTF-16 units when it is longer (spec §6.3).
-
-    The task list goes first: as many whole lines as fit, then ``- … <k> more tasks in the
-    plan document``. When not even that note fits beside the whole summary, the list is only
-    the note and the summary is cut (``TRUNCATED``). Best effort below that: the source
-    line and the bar are never cut.
-    """
-    full = plan_part(summary, source, tasks, tickets)
+def fit_plan_part(summary: str, source: str, units: int) -> str:
+    """``plan_part`` cut to at most ``units`` UTF-16 units when it is longer (spec §6.3):
+    only the summary is cut (``TRUNCATED``). Best effort below that: the bar, the marker
+    and the source line are never cut."""
+    full = plan_part(summary, source)
     if utf16_len(full) <= units:
         return full
-    lines = [_task_line(t, tickets) for t in tasks]
-    budget = units - utf16_len(_plan_part(summary, source, ""))
-    kept, used = 0, 0
-    for i, line in enumerate(lines):
-        cost = utf16_len(line) + 1  # the line and the newline before the next one
-        if used + cost + utf16_len(_more_tasks(len(lines) - i - 1)) > budget:
-            break
-        used, kept = used + cost, i + 1
-    body = "\n".join([*lines[:kept], _more_tasks(len(lines) - kept)])
-    cut = _plan_part(summary, source, body)
-    if utf16_len(cut) <= units:
-        return cut
-    body = _more_tasks(len(lines))
-    room = units - utf16_len(_plan_part("", source, body))
-    return _plan_part(_cut(summary, max(room, 0)), source, body)
+    room = units - utf16_len(plan_part("", source))
+    return plan_part(_cut(summary, max(room, 0)), source)
 
 
 def _markdown_key(text: str | None) -> str:
-    """``text`` with Linear's description normalizations undone on both sides (probe P8
-    and RET-148: list bullets, blank lines, ``_x_`` -> ``*x*``, trailing spaces)."""
+    """``text`` with Linear's description normalizations undone on both sides (probe P8,
+    RET-148 and RET-325: list bullets, blank lines, ``_x_`` -> ``*x*``, trailing spaces,
+    ``](<target>)`` -> ``](target)``)."""
+    text = _BRACKETED_LINK_RE.sub(r"](\1)", (text or "").replace("\r\n", "\n"))
     lines = (_LIST_ITEM_RE.sub(r"\1* ", ln.rstrip()).replace("_", "*")
-             for ln in (text or "").replace("\r\n", "\n").split("\n"))
+             for ln in text.split("\n"))
     return "\n".join(ln for ln in lines if ln)
 
 
