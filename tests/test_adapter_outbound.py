@@ -16,8 +16,8 @@ import time
 import pytest
 
 from test_adapter_inbound import (  # noqa: F401  (also registers the linear platform)
-    D_ISSUE, D_SID, DELEGATION, HUMAN, ISSUE_DELEGATED, M_ISSUE, M_SID, MENTION, TEAM, FakeClient,
-    FakeListener, Gateway, complete, deliver, make_settings, prompted,
+    APP, D_ISSUE, D_SID, DELEGATION, HUMAN, ISSUE_DELEGATED, M_ISSUE, M_SID, MENTION, TEAM,
+    FakeClient, FakeListener, Gateway, complete, deliver, make_settings, prompted,
 )
 from gateway.config import PlatformConfig
 from gateway.platforms import base as base_mod
@@ -26,10 +26,16 @@ from gateway.platforms.event import ProcessingOutcome
 
 from hermes_linear import constants, hooks
 from hermes_linear import outbound as outbound_mod
+from hermes_linear import sessions_open as sessions_open_mod
 from hermes_linear.adapter import ADAPTERS, LinearAdapter
+from hermes_linear.presentation import build_plan
 from hermes_linear.store import Store
 
 D_CHAT = f"{D_ISSUE}:1"
+# A superpowers ticket mid-build: the app's spec, one task started.
+SNAP = {"documents": [{"title": "Spec: Design", "creator_id": APP}],
+        "children": [{"title": "T1 · Build", "state_type": "started", "labels": []}],
+        "attachments": []}
 
 
 # ----------------------------------------------------------------- fakes
@@ -39,6 +45,7 @@ class OutClient(FakeClient):
     def __init__(self, order):
         super().__init__(order)
         self.updates: list[tuple] = []
+        self.summaries: list[tuple] = []  # update_session(summary=) title writes
         self.added_urls: list[tuple] = []
         self.type_delay: dict[str, float] = {}  # activity type -> seconds
         self.fail_types: set[str] = set()
@@ -48,6 +55,16 @@ class OutClient(FakeClient):
         self.team_label_list: list[dict] = [{"id": "lb-blocked", "name": "Blocked"}]
         self.issue_labels: dict[str, list[str]] = {}
         self.issue_updates: list[tuple[str, dict]] = []
+        # presentation_snapshot (RET-308 superpowers plan)
+        self.pres_snapshot: dict = copy.deepcopy(SNAP)
+        self.pres_reads: list[str] = []
+        self.pres_error: Exception | None = None
+
+    async def presentation_snapshot(self, issue_id):
+        self.pres_reads.append(issue_id)
+        if self.pres_error is not None:
+            raise self.pres_error
+        return copy.deepcopy(self.pres_snapshot)
 
     async def issue_get(self, issue_id):
         labels = [lb for lb in self.team_label_list
@@ -74,11 +91,13 @@ class OutClient(FakeClient):
         return await super().create_activity(sid, content, **kw)
 
     async def update_session(self, sid, *, plan=None, external_urls=None,
-                             added_external_urls=None):
+                             added_external_urls=None, summary=None):
+        if summary is not None:
+            self.summaries.append((sid, summary))
+            return
         self.updates.append((sid, plan, external_urls))
         if added_external_urls is not None:
             self.added_urls.append((sid, added_external_urls))
-        return True
 
     async def app_sessions_on_issue(self, issue_id):
         if self.app_delay:
@@ -221,7 +240,9 @@ async def test_send_resolves_reply_to_message_id(env):
     mid = gw.events[0].message_id
     await a.send(D_CHAT, "commentary", metadata={
         "thread_id": None, "reply_to_message_id": mid, "_interim_send": True})
-    assert bodies(client, "thought")[-1] == (D_SID, "commentary")
+    # RET-308 T6: commentary is a continue response.
+    assert client.activities[-1][:2] == (D_SID, {"type": "response", "body": "commentary"})
+    assert client.activities[-1][3] == "continue"
 
 
 async def test_send_resolves_latest_turn_for_chat_and_thread(env):
@@ -373,7 +394,9 @@ async def test_promotes_last_thought_when_no_response(env):
     await a.send(D_CHAT, "the answer", metadata={"reply_to_message_id": mid,
                                                 "_interim_send": True})
     await complete(a, gw.events[0])
-    assert bodies(client, "response") == [(D_SID, "the answer")]
+    # RET-308 T6: the commentary posted as a continue response, then the plain fallback.
+    assert bodies(client, "response") == [(D_SID, "the answer"), (D_SID, "the answer")]
+    assert [sig for *_x, sig, _m in client.activities[-2:]] == ["continue", None]
 
 
 async def test_no_promotion_when_response_posted(env):
@@ -546,6 +569,44 @@ async def test_clarify_free_text_and_select(env):
     assert (row.request_id, row.kind, row.session_key) == ("clar-2", "clarify", "sk")
 
 
+LONG = "x" * 300
+
+
+async def test_clarify_long_choices_posts_numbered_select(env):
+    """Spec §6 (RET-312): Linear refuses an option value over 256 chars, so the whole set
+    is numbered and cut; the body lists the full choices; the row keeps them."""
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    n = len(client.activities)
+    res = await a.send_clarify(M_ISSUE, "Which plan?", [LONG, "b"], "clar-1", "sk",
+                               metadata={"thread_id": M_SID})
+    assert res.success
+    assert len(client.activities) == n + 1  # one elicitation
+    sid, content, eph, signal, smeta = client.activities[-1]
+    assert (sid, content["type"], signal) == (M_SID, "elicitation", "select")
+    values = [o["value"] for o in smeta["options"]]
+    assert all(len(v) <= 256 for v in values)
+    assert values[1] == "2. b" and values[0].startswith("1. x") and values[0].endswith("…")
+    assert [o["label"] for o in smeta["options"]] == values
+    assert content["body"] == f"Which plan?\n\n1. {LONG}\n2. b"
+    assert tuple(store.control("clar-1").choices) == (LONG, "b")  # full choices kept
+
+
+async def test_clarify_long_choice_answer_resolves_full_choice(env, monkeypatch):
+    a, client, gw, store, order = env
+    got = []
+    monkeypatch.setattr(sessions_open_mod, "_resolve_clarify",
+                        lambda rid, answer: got.append((rid, answer)) or True)
+    await deliver(a, MENTION)
+    await a.send_clarify(M_ISSUE, "Which plan?", [LONG, "b"], "clar-1", "sk",
+                         metadata={"thread_id": M_SID})
+    value = client.activities[-1][4]["options"][0]["value"]
+    assert len(value) <= 256 and value != LONG  # the click carries the shortened value
+    await deliver(a, prompted(M_SID, M_ISSUE, value, "act-c"))
+    assert got == [("clar-1", LONG)]
+    assert store.control("clar-1") is None
+
+
 async def test_expired_clarify_posts_thought_and_drops_control(env):
     a, client, gw, store, order = env
     await deliver(a, MENTION)
@@ -697,6 +758,245 @@ async def test_todo_updates_plan(env, session_env):
     assert acts(client, "action") == []  # the plan is the todo's rendering
 
 
+# ------------------------------------------------- superpowers plan (RET-308 §1.1, §1.2, §1.5)
+
+
+def _plans(client, sid=None):
+    return [(s, p) for s, p, _u in client.updates
+            if p is not None and (sid is None or s == sid)]
+
+
+def _skill_view(name="linear:manage-superpowers", status="ok", cid="sv1", success=True):
+    hooks.on_post_tool_call("skill_view", {"name": name},
+                            json.dumps({"success": success, "name": name}), "t",
+                            tool_call_id=cid, status=status)
+
+
+def _sync(tool="linear_sync_plan", ok=True, cid="s1"):
+    hooks.on_post_tool_call(tool, {"issue": "RET-1"}, json.dumps({"ok": ok}), "t",
+                            tool_call_id=cid, status="ok")
+
+
+async def _delegated(a, gw, session_env):
+    await deliver(a, DELEGATION)
+    session_env(platform="linear", message_id=gw.events[0].message_id, chat_id=D_CHAT)
+
+
+async def test_skill_view_marks_and_rebuilds(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    _skill_view()
+    await settle(a)
+    assert store.is_superpowers(D_SID) is True
+    assert client.pres_reads == [D_ISSUE]
+    assert _plans(client) == [(D_SID, build_plan(SNAP, APP))]
+
+
+async def test_skill_view_other_skill_ignored(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    _skill_view(name="linear:other-skill", cid="sv1")
+    _skill_view(name="linear:manage-superpowers", status="error", cid="sv2")  # failed load
+    await settle(a)
+    assert store.is_superpowers(D_SID) is False
+    assert client.pres_reads == [] and _plans(client) == []
+
+
+async def test_skill_view_needs_success_true(env, session_env):
+    """R8: Hermes returns ``{"success": false}`` for a missing skill without an error
+    status; that load neither marks nor rebuilds. Non-JSON results don't count either."""
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    _skill_view(success=False, cid="sv1")
+    hooks.on_post_tool_call("skill_view", {"name": "linear:manage-superpowers"}, "loaded",
+                            "t", tool_call_id="sv2", status="ok")
+    await settle(a)
+    assert store.is_superpowers(D_SID) is False
+    assert client.pres_reads == [] and _plans(client) == []
+
+
+async def test_sync_tools_rebuild_only_on_ok(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    # R6: a failed (ok false) or non-JSON sync neither marks nor rebuilds.
+    _sync("linear_sync_spec", ok=False, cid="bad1")
+    hooks.on_post_tool_call("linear_task_state", {}, "not json", "t", tool_call_id="bad2",
+                            status="ok")
+    hooks.on_post_tool_call("linear_comment", {}, json.dumps({"ok": True}), "t",
+                            tool_call_id="bad3", status="ok")  # not a rebuild tool
+    await settle(a)
+    assert client.pres_reads == [] and _plans(client) == []
+    assert store.is_superpowers(D_SID) is False
+    for i, tool in enumerate(sorted(outbound_mod.REBUILD_TOOLS)):
+        _sync(tool, ok=True, cid=f"ok{i}")
+        await settle(a)
+    assert sorted(outbound_mod.REBUILD_TOOLS) == [
+        "linear_sync_plan", "linear_sync_spec", "linear_task_state"]
+    assert client.pres_reads == [D_ISSUE] * 3
+    assert len(_plans(client, D_SID)) == 3
+    assert store.is_superpowers(D_SID) is True  # R6: a successful sync marks
+
+
+async def test_sync_marks_then_todo_writes_no_plan(env, session_env):
+    """R6: an unmarked session that runs a successful sync becomes a superpowers session,
+    so its later todo calls don't overwrite the ticket-derived plan."""
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    assert store.is_superpowers(D_SID) is False
+    _sync("linear_task_state", cid="s1")
+    await settle(a)
+    assert store.is_superpowers(D_SID) is True
+    assert _plans(client) == [(D_SID, build_plan(SNAP, APP))]
+    n = len(client.updates)
+    todo = json.dumps({"todos": [{"id": "1", "content": "Write tests", "status": "pending"}]})
+    hooks.on_post_tool_call("todo", {}, todo, "t", tool_call_id="c1")
+    await settle(a)
+    assert client.updates[n:] == []
+
+
+async def test_rebuild_plan_never_raises(env, session_env, caplog):
+    """rebuild_plan is public (Task 5 calls it directly): any store/rebuilder error is one
+    WARNING with the sid and exception type, never raised to the caller."""
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    store.mark_superpowers(D_SID, D_ISSUE)  # rebuild_plan only rebuilds a marked session
+    t = outbound_mod.Target(D_SID, "m1", (D_CHAT, None), "hook")
+
+    class Boom(Exception):
+        pass
+
+    def boom(*_a, **_k):
+        raise Boom("secret detail")
+
+    for attr, obj in [("session", store), ("request", a.plans)]:
+        caplog.clear()
+        orig = getattr(obj, attr)
+        setattr(obj, attr, boom)
+        try:
+            with caplog.at_level(logging.WARNING, logger="hermes_linear"):
+                a.outbound.rebuild_plan(t)
+        finally:
+            setattr(obj, attr, orig)
+        warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warns) == 1, warns
+        assert D_SID in warns[0] and "Boom" in warns[0] and "secret" not in warns[0]
+    await settle(a)
+    assert _plans(client) == []
+
+
+async def test_rebuild_plan_skips_unmarked_session(env, session_env):
+    """Ruling R16: ``rebuild_plan`` (what a PR attach calls) rebuilds only a marked
+    session; an ordinary session keeps its todo plan."""
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    a.outbound.rebuild_plan(outbound_mod.Target(D_SID, "m1", (D_CHAT, None), "tool"))
+    await settle(a)
+    assert client.pres_reads == [] and _plans(client) == []
+    assert store.is_superpowers(D_SID) is False
+    todo = json.dumps({"todos": [{"id": "1", "content": "Write tests", "status": "pending"}]})
+    hooks.on_post_tool_call("todo", {}, todo, "t", tool_call_id="c1")
+    await settle(a)
+    assert _plans(client) == [(D_SID, [{"content": "Write tests", "status": "pending"}])]
+
+
+async def test_todo_suppressed_for_superpowers_session(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    todo = json.dumps({"todos": [{"id": "1", "content": "Write tests", "status": "pending"}]})
+    hooks.on_post_tool_call("todo", {}, todo, "t", tool_call_id="c1")
+    await settle(a)
+    assert _plans(client) == [(D_SID, [{"content": "Write tests", "status": "pending"}])]
+    _skill_view()
+    await settle(a)
+    n = len(client.updates)
+    hooks.on_post_tool_call("todo", {}, todo, "t", tool_call_id="c2")
+    await settle(a)
+    assert client.updates[n:] == []  # the superpowers plan stands
+    assert all(c["action"] != "todo" for _s, c in acts(client, "action"))  # still returns early
+
+
+async def test_rebuild_coalesces(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    for _ in range(3):
+        a.plans.request(D_SID, D_ISSUE)  # all before the queue drains
+    await settle(a)
+    assert client.pres_reads == [D_ISSUE]
+    assert len(_plans(client, D_SID)) == 1
+    a.plans.request(D_SID, D_ISSUE)  # drained: a new request reads again
+    await settle(a)
+    assert client.pres_reads == [D_ISSUE] * 2
+
+
+async def test_rebuild_coalesces_hook_events(env, session_env):
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    for i in range(3):
+        _sync(cid=f"c{i}")
+    await settle(a)
+    assert client.pres_reads == [D_ISSUE]
+
+
+async def test_rebuild_also_targets_delegation_session(env, session_env):
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    store.record_session("sess-d-sp", M_ISSUE, None, "delegation")
+    store.mark_superpowers("sess-d-sp", M_ISSUE)
+    session_env(platform="linear", message_id="", chat_id=M_ISSUE, thread_id=M_SID)
+    _sync()
+    await settle(a)
+    assert sorted(s for s, _p in _plans(client)) == sorted([M_SID, "sess-d-sp"])
+    assert client.pres_reads == [M_ISSUE, M_ISSUE]
+
+
+async def test_rebuild_skips_unmarked_delegation_session(env, session_env):
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    store.record_session("sess-d-plain", M_ISSUE, None, "delegation")
+    session_env(platform="linear", message_id="", chat_id=M_ISSUE, thread_id=M_SID)
+    _sync()
+    await settle(a)
+    assert [s for s, _p in _plans(client)] == [M_SID]
+
+
+async def test_new_delegation_session_not_marked_by_old(env, session_env):
+    """Review Focus 2: the mark is per agent session; a re-delegation's new session is
+    not a superpowers session because its predecessor was."""
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    store.record_session("sess-d-old", M_ISSUE, None, "delegation")
+    store.mark_superpowers("sess-d-old", M_ISSUE)
+    store.record_session("sess-d-new", M_ISSUE, None, "delegation")  # re-delegated
+    assert store.is_superpowers("sess-d-new") is False
+    session_env(platform="linear", message_id="", chat_id=M_ISSUE, thread_id=M_SID)
+    _sync()
+    await settle(a)
+    assert [s for s, _p in _plans(client)] == [M_SID]  # neither delegation session
+
+
+async def test_rebuild_failure_logged(env, session_env, caplog):
+    from hermes_linear.linear_client import LinearError
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    for i, err in enumerate([LinearError("gone", code="NOT_FOUND"),
+                             RuntimeError("secret detail")]):
+        client.pres_error = err
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="hermes_linear"):
+            _sync(cid=f"c{i}")
+            await settle(a)
+        warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warns) == 1, warns
+        assert D_SID in warns[0] and type(err).__name__ in warns[0]
+        assert "secret detail" not in warns[0] and "gone" not in warns[0]
+    assert _plans(client) == []  # the stored plan is untouched
+    # The session's queue still works after the failures.
+    client.pres_error = None
+    _sync(cid="c9")
+    await settle(a)
+    assert _plans(client) == [(D_SID, build_plan(SNAP, APP))]
+
+
 async def test_external_url_once():
     a, client, gw, store, order = new_adapter(
         settings=make_settings(session_url="https://hermes.example/s/{session_id}"))
@@ -792,10 +1092,12 @@ async def test_interim_after_response_dropped(env, caplog):
     assert [(s, c["type"], c.get("body")) for s, c, *_ in client.activities[n:]] == [
         (D_SID, "response", "late final")]
     assert "dropped" in caplog.text
-    # A new turn of the same agent session is in flight: thoughts are posted again.
+    # A new turn of the same agent session is in flight: commentary is posted again
+    # (RET-308 T6: as a continue response).
     await deliver(a, prompted(D_SID, D_ISSUE, "more", "act-2"))
     await a.send(D_CHAT, "note", metadata={"reply_to_message_id": mid, "_interim_send": True})
-    assert bodies(client, "thought")[-1] == (D_SID, "note")
+    assert client.activities[-1][1:4] == ({"type": "response", "body": "note"}, False,
+                                          "continue")
 
 
 async def test_post_tool_after_stop_dropped(env, session_env, monkeypatch):
@@ -913,13 +1215,18 @@ async def test_heartbeat_thought_never_promoted(env):
     await a.send(D_CHAT, "⏳ Still working... (10 min elapsed)",
                  metadata={"thread_id": None, "_interim_send": True})
     await complete(a, gw.events[0])  # SUCCESS; the final send was deduplicated
-    assert bodies(client, "response") == [(D_SID, "the answer")]  # commentary, not heartbeat
+
+    def plain():  # RET-308 T6: commentary itself is a continue response; count the others
+        return [(s, c["body"]) for s, c, _e, sig, _m in client.activities
+                if c["type"] == "response" and sig is None]
+
+    assert plain() == [(D_SID, "the answer")]  # commentary, not heartbeat
     # A turn whose only thought is a status notice gets no promoted response.
     await deliver(a, prompted(D_SID, D_ISSUE, "more", "act-2"))
     await a.send(D_CHAT, "⏳ Still working...", metadata={"thread_id": None,
                                                          "_interim_send": True})
     await complete(a, gw.events[-1])
-    assert bodies(client, "response") == [(D_SID, "the answer")]
+    assert plain() == [(D_SID, "the answer")]
     assert a.outbound.last_thought == {}
 
 
@@ -1023,10 +1330,14 @@ async def test_attachment_after_response_posted_as_response(env, tmp_path):
     assert md.get("notify") is True and "reply_to_message_id" not in md  # the real base shape
     assert [r.success for r in results] == [True, True, True]
     await complete(a, ev)
-    kinds = [c["type"] for _s, c, *_ in client.activities]
-    first = kinds.index("response")
-    assert kinds[first:] == ["response", "response", "response"]  # final, image, document
-    got = [b for _s, b in bodies(client, "response")]
+    # RET-308 T6: the commentary "looking" is a continue response before the final.
+    assert client.activities[-4][1] == {"type": "response", "body": "looking"}
+    assert client.activities[-4][3] == "continue"
+    kinds = [(c["type"], sig) for _s, c, _e, sig, _m in client.activities]
+    first = kinds.index(("response", None))
+    assert kinds[first:] == [("response", None)] * 3  # final, image, document
+    got = [c["body"] for _s, c, _e, sig, _m in client.activities
+           if c["type"] == "response" and sig is None]
     assert got[0] == "Here is the chart"
     assert got[1].startswith("![chart](https://x.example/chart.png)")
     assert got[2] == "Attached file: report.pdf (not uploaded to Linear)"
@@ -1175,6 +1486,86 @@ async def test_primary_multiplexed_profile_routes_tool_events(session_env):
                                                    "parameter": "ls", "result": "x"})]
     finally:
         await a.disconnect()
+
+
+# ------------------------------------------- RET-308 T6: commentary is a continue response
+# Hermes (verified at a428f5344f, spec §9): agent commentary reaches send() with
+# metadata reply_to_message_id (+ thread_id in mention threads) and _interim_send; gateway
+# status sends (heartbeat, stuck warning, approval text) carry thread metadata only.
+
+
+def last_act(client):
+    sid, content, eph, signal, _smeta = client.activities[-1]
+    return sid, content, eph, signal
+
+
+async def test_commentary_posts_continue_response(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    mid = gw.events[0].message_id
+    res = await a.send(D_CHAT, "Reading the tests first.", metadata={
+        "thread_id": None, "reply_to_message_id": mid, "_interim_send": True})
+    assert res.success
+    assert last_act(client) == (D_SID, {"type": "response", "body": "Reading the tests first."},
+                                False, "continue")
+    assert mid not in a.outbound.responded
+    await a.send(D_CHAT, "All done", reply_to=mid, metadata={"notify": True})
+    assert last_act(client) == (D_SID, {"type": "response", "body": "All done"}, False, None)
+    assert mid in a.outbound.responded
+    n = len(client.activities)
+    await complete(a, gw.events[0])
+    assert len(client.activities) == n  # the final was the turn's response: no fallback
+
+
+async def test_mention_commentary_posts_continue_response(env):
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    mid = gw.events[0].message_id
+    await a.send(M_ISSUE, "Checking.", metadata={"thread_id": M_SID, "reply_to_message_id": mid,
+                                                 "_interim_send": True})
+    assert last_act(client) == (M_SID, {"type": "response", "body": "Checking."}, False,
+                                "continue")
+    # The mention thread's status shape: thread_id only.
+    await a.send(M_ISSUE, "⏳ Still working...", metadata={"thread_id": M_SID,
+                                                          "_interim_send": True})
+    assert last_act(client)[1]["type"] == "thought" and last_act(client)[3] is None
+
+
+async def test_status_notice_stays_thought(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    for text in ("⏳ Still working... (10 min elapsed)", "⚠️ I seem to be stuck"):
+        await a.send(D_CHAT, text, metadata={"_interim_send": True})
+        assert last_act(client) == (D_SID, {"type": "thought", "body": text}, False, None)
+    assert bodies(client, "response") == []
+
+
+async def test_commentary_after_final_dropped(env, caplog):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    mid = gw.events[0].message_id
+    await a.send(D_CHAT, "All done", reply_to=mid, metadata={"notify": True})
+    n = len(client.activities)
+    with caplog.at_level(logging.DEBUG, logger="hermes_linear.outbound"):
+        res = await a.send(D_CHAT, "one more remark", metadata={
+            "thread_id": None, "reply_to_message_id": mid, "_interim_send": True})
+    await a.wait_idle()
+    assert res.success and len(client.activities) == n
+    assert "dropped" in caplog.text
+    await complete(a, gw.events[0])
+    assert last_act(client) == (D_SID, {"type": "response", "body": "All done"}, False, None)
+
+
+async def test_fallback_after_dedup_is_plain_response(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    mid = gw.events[0].message_id
+    await a.send(D_CHAT, "the answer", metadata={"thread_id": None, "reply_to_message_id": mid,
+                                                "_interim_send": True})
+    await complete(a, gw.events[0])  # SUCCESS; the final send was deduplicated
+    await settle(a)
+    assert [(c["type"], c["body"], signal) for _s, c, _e, signal, _m in client.activities[-2:]] == [
+        ("response", "the answer", "continue"), ("response", "the answer", None)]
 
 
 @pytest.mark.parametrize("net", ["safety", "stop_settle"])

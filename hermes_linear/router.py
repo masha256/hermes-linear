@@ -22,6 +22,7 @@ exempt from the allowlist; denied humans are dropped.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -37,13 +38,18 @@ from .models import (
     Fatal,
     Ignore,
     Interrupt,
+    LinkPR,
     Refuse,
     Reply,
     ResolveControl,
     SetMode,
+    SetTitle,
     StartTurn,
 )
+from .presentation import GITHUB_PR_RE, session_title
 from .store import SessionRow, Store, Ticket
+
+log = logging.getLogger(__name__)
 
 ACK_TEXT = "On it"
 DEFAULT_AUTHOR = "Linear user"
@@ -167,14 +173,30 @@ def _session_key(row: SessionRow | None, ticket: Ticket) -> tuple[str, str | Non
 
 async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision]:
     action = event.get("action")
-    if action not in ("created", "prompted"):
-        return [Ignore(f"unhandled agent session action {action!r}")]
-
-    store = ctx.store
     session = _d(event.get("agentSession"))
     activity = _d(event.get("agentActivity"))
-    issue = _d(session.get("issue"))
     sid = session.get("id") or activity.get("agentSessionId")
+    if action not in ("created", "prompted"):
+        # RET-308 §5.1 (R14): a dismissal only when ``dismissedAt`` is set. Keys only, never
+        # content: this shows what Linear really sends.
+        dismissed = bool(session.get("dismissedAt"))
+        log.warning("linear: unhandled agent session action %r (agentSession keys %s, "
+                    "agentActivity keys %s); %s",
+                    action, sorted(session), sorted(activity),
+                    "stopping the session" if dismissed else "ignored")
+        if not sid or not dismissed:
+            return [Ignore(f"unhandled agent session action {action!r}")]
+        return [Interrupt(sid)]  # R20: stopped like Stop, one "Stopped."
+    # R20 (live test 2026-12-16): archiving a running session or removing the delegate sends
+    # a stop signal with dismissedAt set. It is a Stop press, so it takes the Stop path below.
+    stop = action == "prompted" and activity.get("signal") == "stop"
+    if sid and session.get("dismissedAt") and not stop:  # §5.1: never starts a turn
+        # R17: never silent. One WARNING with the sid and action only, never content.
+        log.warning("linear: %s on dismissed session %s: stopped, no turn", action, sid)
+        return [Interrupt(sid)]
+
+    store = ctx.store
+    issue = _d(session.get("issue"))
     issue_id = session.get("issueId") or issue.get("id")
     if not sid or not issue_id:
         return [Ignore("agent session event without session or issue")]
@@ -238,10 +260,15 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
             if parent:  # RET-107: no turn, no delegated mode
                 return [Reply(sid, issue_id, task_ticket_text(parent))]
             gen = _delegation_generation(ticket, ticket.state_type)
-            return [
+            out: list[Decision] = [
                 SetMode(issue_id, "delegated", gen),
                 turn(ticket_chat_id(issue_id, gen), None, prompt_context, True),
             ]
+            ident = issue.get("identifier") or ticket.identifier
+            title = session_title(ident, issue.get("title")) if ident else None
+            if title is not None:  # RET-308 §2: set once, here only; a human rename sticks
+                out.append(SetTitle(sid, title))
+            return out
         if ticket.mode == "delegated":  # §6.2.3 mention joins the ticket session
             body = _thread_portion(prompt_context)
             return [turn(ticket_chat_id(issue_id, ticket.generation), None, body, False)]
@@ -524,8 +551,13 @@ async def _delegate_change(
         gen = _delegation_generation(ticket, state_type or ticket.state_type)
         return [SetMode(issue_id, "delegated", gen), AwaitDelegation(issue_id, DELEGATION_WAIT_S)]
     if old == me and new != me:  # §6.4 un-delegated
+        # RET-308 §5.2: only sessions with a turn in flight or queued are stopped, and QUIETLY
+        # (R21). Linear dismisses them and sends its own stop signal ~0.9 s later (live test
+        # 2026-12-16); only an activity posted after that signal ends `stopping`, so the
+        # signal's Stop path gets the one "Stopped.".
         interrupts: list[Decision] = [
-            Interrupt(s.agent_session_id) for s in ctx.store.sessions_for_issue(issue_id)
+            Interrupt(s.agent_session_id, only_if_busy=True, quiet=True)
+            for s in ctx.store.sessions_for_issue(issue_id)
         ]
         return interrupts + [SetMode(issue_id, "untouched", ticket.generation)]
     return []
@@ -601,10 +633,15 @@ async def _attachment(event: dict, ctx: RouterContext) -> list[Decision]:
     if not await _context_allowed(event, ctx):
         return [Ignore("denied actor")]
     link = " ".join(x for x in (data.get("title"), data.get("url")) if x)
-    return [AddContext((ContextItem(
+    out: list[Decision] = [AddContext((ContextItem(
         issue_id=issue_id, kind="attachment", field="link", old=None, new=link,
         actor=_actor_name(event), at=_at(event),
     ),))]
+    url = data.get("url")
+    if (event.get("action") == "create" and isinstance(url, str) and issue_id
+            and GITHUB_PR_RE.match(url)):
+        out.append(LinkPR(issue_id, url))  # RET-308 §3.2: the PR goes on the session too
+    return out
 
 
 # --------------------------------------------------------------- Project

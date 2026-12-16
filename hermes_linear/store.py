@@ -173,6 +173,14 @@ CREATE TABLE IF NOT EXISTS plugin_status (
     value TEXT NOT NULL,
     at    REAL NOT NULL
 );
+
+-- Agent sessions that loaded the manage-superpowers skill (RET-308 §1.1): their plan is
+-- derived from the ticket, not the todo list. Per agent session, never per ticket.
+CREATE TABLE IF NOT EXISTS superpowers_sessions (
+    agent_session_id TEXT PRIMARY KEY,
+    issue_id         TEXT NOT NULL,
+    at               REAL NOT NULL
+);
 """
 
 # Approval requests older than this are pruned on ``put_request`` and never taken.
@@ -485,6 +493,30 @@ class Store:
 
     def is_session_root(self, comment_id: str) -> bool:
         return self.session_by_root_comment(comment_id) is not None
+
+    def newest_delegation_session(self, issue_id: str) -> SessionRow | None:
+        """The ticket's most recently created ``delegation`` session, if any."""
+        with self._lock:
+            r = self._one(
+                "SELECT * FROM sessions WHERE issue_id = ? AND kind = 'delegation' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (issue_id,),
+            )
+        return self._session_row(r)
+
+    # superpowers sessions (RET-308 §1.1) ---------------------------------
+
+    def mark_superpowers(self, agent_session_id: str, issue_id: str) -> None:
+        """Mark one agent session (idempotent; the first mark's time is kept)."""
+        self._write(lambda: self.conn.execute(
+            "INSERT OR IGNORE INTO superpowers_sessions (agent_session_id, issue_id, at) "
+            "VALUES (?, ?, ?)", (agent_session_id, issue_id, time.time())))
+
+    def is_superpowers(self, agent_session_id: str) -> bool:
+        with self._lock:
+            r = self._one("SELECT 1 FROM superpowers_sessions WHERE agent_session_id = ?",
+                          (agent_session_id,))
+        return r is not None
 
     # turns ---------------------------------------------------------------
 

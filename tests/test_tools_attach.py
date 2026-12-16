@@ -8,12 +8,15 @@ control; strict delivery mode is switched off so the default policy is what's ju
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import logging
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -565,7 +568,8 @@ def sessions(ws):
     """Record ``update_session`` calls on the fake workspace (it has no session model)."""
     seen: list[tuple] = []
 
-    async def update_session(sid, *, plan=None, external_urls=None, added_external_urls=None):
+    async def update_session(sid, *, plan=None, external_urls=None, added_external_urls=None,
+                             summary=None):
         seen.append((sid, plan, external_urls, added_external_urls))
 
     ws.update_session = update_session
@@ -653,3 +657,293 @@ def test_session_link_schema():
     assert agent_tools.linear_session_link is TOOL_HANDLERS["linear_session_link"]
     assert "linear_session_link" in agent_tools.__all__
     assert "linear_session_link" not in tool_approval.GATED_TOOLS
+
+
+# -- PR link on the session (RET-308 spec §3.1)
+#
+# A PR attached inside a Linear session also links the turn's agent session. It never
+# marks a session; ``rebuild_plan`` then rebuilds only sessions already marked (Ruling
+# R16, amending R6 for the attach). ``rebuild_plan`` is spied on: it records the thread
+# it ran on, which must be the adapter loop (Ruling R1).
+
+PR_LINK = [{"label": "Pull request", "url": PR}]
+
+
+@pytest.fixture
+def rebuilds(adapter, monkeypatch):
+    seen: list[tuple[str, str]] = []
+
+    def spy(t):
+        seen.append((t.sid, threading.current_thread().name))
+
+    monkeypatch.setattr(adapter.outbound, "rebuild_plan", spy)
+    return seen
+
+
+@pytest.fixture
+def turn(adapter):
+    """The in-flight Linear turn ``sid-m1`` (key ``sk``) and its stored session row."""
+    put_turn(adapter, "sk", SELF)
+    adapter._store.record_session("sid-m1", SELF, None, "delegation")
+    return "sid-m1"
+
+
+def _link_warnings(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and "PR link" in r.getMessage()]
+
+
+def test_pr_attach_links_on_loop_without_marking(pin_ctx, ws, adapter, sessions,
+                                                 rebuilds, turn):
+    out = linear_attach({"id": "RET-1", "url": PR})
+    assert out == {"ok": True, "attachment_id": next(iter(ws.attachments)), "issue": "RET-1",
+                   "url": PR}  # the attach result is unchanged
+    assert sessions == [(turn, None, None, PR_LINK)]
+    assert rebuilds == [(turn, "GATEWAY-LOOP")]  # called on the adapter loop (R1)
+    assert adapter._store.is_superpowers(turn) is False  # an attach never marks (R16)
+
+
+def test_already_linked_still_links(pin_ctx, ws, adapter, sessions, rebuilds, turn):
+    """Spec §3.1: the agent may re-attach because the session lacks the link."""
+    msg = "This URL has already been linked with RET-92."
+
+    async def boom(*a):
+        raise LinearError("Unable to create issue attachment", code="INPUT_ERROR", detail=msg)
+
+    ws.attachment_link_github_pr = boom
+    out = linear_attach({"id": "RET-1", "url": PR})
+    assert out == {"ok": False, "error": "ALREADY_LINKED", "message": msg}
+    assert sessions == [(turn, None, None, PR_LINK)]
+    assert rebuilds == [(turn, "GATEWAY-LOOP")]
+    assert adapter._store.is_superpowers(turn) is False
+
+
+def test_other_link_error_does_not_link(pin_ctx, ws, adapter, sessions, rebuilds, turn):
+    async def boom(*a):
+        raise LinearError("slow down", code="RATELIMITED")
+
+    ws.attachment_link_github_pr = boom
+    assert linear_attach({"id": "RET-1", "url": PR})["error"] == "RATELIMITED"
+    assert sessions == [] and rebuilds == []
+    assert adapter._store.is_superpowers(turn) is False
+
+
+def test_non_pr_url_does_not_link(pin_ctx, ws, adapter, sessions, rebuilds, turn, png):
+    for url in ("https://example.test/build/42", "https://github.com/a/b/issues/3"):
+        assert linear_attach({"id": "RET-1", "url": url})["ok"] is True
+    assert linear_attach({"id": "RET-1", "path": str(png)})["ok"] is True
+    assert sessions == [] and rebuilds == []
+    assert adapter._store.is_superpowers(turn) is False
+
+
+@pytest.mark.parametrize("relinked", [False, True])
+def test_link_write_failure_keeps_result(pin_ctx, ws, adapter, rebuilds, turn, caplog,
+                                         relinked):
+    async def broken(sid, **kw):
+        raise RuntimeError("secret detail")
+
+    ws.update_session = broken
+    if relinked:
+        async def boom(*a):
+            raise LinearError("x", code="INPUT_ERROR", detail="already been linked")
+        ws.attachment_link_github_pr = boom
+    with caplog.at_level(logging.WARNING):
+        out = linear_attach({"id": "RET-1", "url": PR})
+    if relinked:
+        assert out == {"ok": False, "error": "ALREADY_LINKED", "message": "already been linked"}
+    else:
+        assert out["ok"] is True and out["url"] == PR
+    warns = _link_warnings(caplog)
+    assert len(warns) == 1, warns
+    assert turn in warns[0] and "RuntimeError" in warns[0]
+    assert "secret detail" not in caplog.text
+    assert rebuilds == [(turn, "GATEWAY-LOOP")]  # the rebuild doesn't depend on the link
+
+
+def test_link_write_bounded(pin_ctx, ws, adapter, rebuilds, turn, caplog, monkeypatch):
+    from hermes_linear import presentation
+
+    monkeypatch.setattr(presentation, "PR_LINK_TIMEOUT_S", 0.05)
+
+    async def hangs(sid, **kw):
+        await asyncio.sleep(5)
+
+    ws.update_session = hangs
+    with caplog.at_level(logging.WARNING):
+        out = linear_attach({"id": "RET-1", "url": PR})
+    assert out["ok"] is True
+    warns = _link_warnings(caplog)
+    assert len(warns) == 1 and turn in warns[0] and "TimeoutError" in warns[0]
+
+
+def test_no_link_without_turn(pin_ctx, ws, adapter, sessions, rebuilds):
+    """A Linear session whose turn isn't found (e.g. a subagent): attach only."""
+    assert linear_attach({"id": "RET-1", "url": PR})["ok"] is True
+    assert sessions == [] and rebuilds == []
+
+
+def test_no_link_outside_linear_session(pin_ctx, ws, adapter, sessions, rebuilds, turn):
+    """Off Linear the context carries the caller's own key; it never selects a Linear turn."""
+    adapter._settings = dataclasses.replace(adapter._settings, outside_session_writes="allow")
+    pin_ctx(linear=False)  # key "sk" stays bound: the same key as the Linear turn
+    assert linear_attach({"id": "RET-1", "url": PR})["ok"] is True
+    assert _attaches(ws) == [("attachment_link_github_pr", (SELF, PR))]
+    assert sessions == [] and rebuilds == []
+    assert adapter._store.is_superpowers(turn) is False
+
+
+TODO = json.dumps({"todos": [{"id": "1", "content": "Write tests", "status": "pending"}]})
+
+
+def _todo_call(adapter, sid):
+    """A later ``todo`` call in turn ``sid`` (mid ``m1``, key ``sk``), on the adapter loop;
+    returns the plans ``Outbound`` wrote."""
+    from hermes_linear.outbound import Target
+
+    written: list[tuple] = []
+    adapter.outbound._update_plan = lambda s, plan: written.append((s, plan))
+
+    async def call():
+        adapter.outbound.tool_event("finish", Target(sid, "m1", ("sk", None), "hook"),
+                                    {"tool_name": "todo", "args": {}, "result": TODO})
+
+    asyncio.run_coroutine_threadsafe(call(), adapter.event_loop).result(5)
+    return written
+
+
+def test_pr_attach_unmarked_session_neither_marks_nor_rebuilds(pin_ctx, ws, adapter, sessions,
+                                                               plan_requests, turn):
+    """Ruling R16: a PR attach on an ordinary ticket links the session and leaves its todo
+    plan alone (real ``Outbound``, no spy on ``rebuild_plan``)."""
+    out = linear_attach({"id": "RET-1", "url": PR})
+    assert out["ok"] is True and sessions == [(turn, None, None, PR_LINK)]
+    assert adapter._store.is_superpowers(turn) is False
+    assert plan_requests == []
+    assert _todo_call(adapter, turn) == [
+        (turn, [{"content": "Write tests", "status": "pending"}])]  # still the todo plan
+
+
+def test_pr_attach_marked_session_rebuilds(pin_ctx, ws, adapter, sessions, plan_requests,
+                                           turn):
+    adapter._store.mark_superpowers(turn, SELF)
+    out = linear_attach({"id": "RET-1", "url": PR})
+    assert out["ok"] is True and sessions == [(turn, None, None, PR_LINK)]
+    assert plan_requests == [(turn, SELF)]
+    assert adapter._store.is_superpowers(turn) is True
+
+
+def test_pr_attach_unmarked_mention_rebuilds_marked_build(pin_ctx, ws, adapter, sessions,
+                                                          plan_requests, mention):
+    """Same ticket: the unmarked @mention turn isn't rebuilt, its marked build is."""
+    adapter._store.record_session(BUILD, SELF, None, "delegation")
+    adapter._store.mark_superpowers(BUILD, SELF)
+    assert linear_attach({"id": "RET-1", "url": PR})["ok"] is True
+    assert sessions == [(mention, None, None, PR_LINK), (BUILD, None, None, PR_LINK)]
+    assert plan_requests == [(BUILD, SELF)]
+    assert adapter._store.is_superpowers(mention) is False
+
+
+# -- PR link on the build's delegation session (Ruling R9)
+#
+# A PR attached from an @mention-thread turn also links the attached issue's newest
+# delegation session (the build); no session is marked (R16). The app's own attach
+# webhook is an echo, so this is the only path that links the build.
+
+BUILD = "sid-build"
+
+
+@pytest.fixture
+def plan_requests(adapter, monkeypatch):
+    seen: list[tuple[str, str]] = []
+    monkeypatch.setattr(adapter.plans, "request", lambda sid, issue: seen.append((sid, issue)))
+    return seen
+
+
+@pytest.fixture
+def mention(adapter):
+    """The in-flight @mention-thread turn ``sid-m1`` (key ``sk``) on ``SELF``."""
+    put_turn(adapter, "sk", SELF)
+    adapter._store.record_session("sid-m1", SELF, "c-root", "mention")
+    return "sid-m1"
+
+
+def test_mention_turn_also_links_build_session(pin_ctx, ws, adapter, sessions, rebuilds,
+                                               plan_requests, mention):
+    adapter._store.record_session(BUILD, SELF, None, "delegation")
+    out = linear_attach({"id": "RET-1", "url": PR})
+    assert out["ok"] is True and out["url"] == PR
+    assert sessions == [(mention, None, None, PR_LINK), (BUILD, None, None, PR_LINK)]
+    assert rebuilds == [(mention, "GATEWAY-LOOP")]  # same ticket: rebuild_plan covers BUILD
+    assert plan_requests == []  # no second rebuild
+    assert adapter._store.is_superpowers(mention) is False  # an attach never marks (R16)
+    assert adapter._store.is_superpowers(BUILD) is False
+
+
+def test_turn_is_the_build_session_links_once(pin_ctx, ws, adapter, sessions, rebuilds,
+                                              plan_requests, turn):
+    assert linear_attach({"id": "RET-1", "url": PR})["ok"] is True
+    assert sessions == [(turn, None, None, PR_LINK)]
+    assert plan_requests == []
+
+
+def test_no_build_session_links_turn_only(pin_ctx, ws, adapter, sessions, rebuilds,
+                                          plan_requests, mention, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert linear_attach({"id": "RET-1", "url": PR})["ok"] is True
+    assert sessions == [(mention, None, None, PR_LINK)]
+    assert _link_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("relinked", [False, True])
+def test_build_link_failure_keeps_result(pin_ctx, ws, adapter, rebuilds, mention, caplog,
+                                         relinked):
+    adapter._store.record_session(BUILD, SELF, None, "delegation")
+    seen = []
+
+    async def update_session(sid, **kw):
+        if sid == BUILD:
+            raise RuntimeError("secret detail")
+        seen.append(sid)
+
+    ws.update_session = update_session
+    if relinked:
+        async def boom(*a):
+            raise LinearError("x", code="INPUT_ERROR", detail="already been linked")
+        ws.attachment_link_github_pr = boom
+    with caplog.at_level(logging.WARNING):
+        out = linear_attach({"id": "RET-1", "url": PR})
+    if relinked:
+        assert out == {"ok": False, "error": "ALREADY_LINKED", "message": "already been linked"}
+    else:
+        assert out == {"ok": True, "attachment_id": next(iter(ws.attachments)),
+                       "issue": "RET-1", "url": PR}
+    assert seen == [mention]
+    warns = _link_warnings(caplog)
+    assert len(warns) == 1, warns
+    assert BUILD in warns[0] and "RuntimeError" in warns[0]
+    assert "secret detail" not in caplog.text
+    assert rebuilds == [(mention, "GATEWAY-LOOP")]
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_other_issue_build_session_linked(pin_ctx, ws, adapter, sessions, rebuilds,
+                                          plan_requests, mention, marked):
+    """The attached issue isn't the turn's ticket: its own newest delegation session gets
+    the link; ``rebuild_plan`` (keyed on the turn's ticket) misses it, so a superpowers build
+    is rebuilt here, once."""
+    adapter._store.record_session("sid-self-build", SELF, None, "delegation")
+    adapter._store.record_session(BUILD, "uuid-child", None, "delegation")
+    if marked:
+        adapter._store.mark_superpowers(BUILD, "uuid-child")
+    assert linear_attach({"id": "RET-2", "url": PR})["ok"] is True
+    assert sessions == [(mention, None, None, PR_LINK), (BUILD, None, None, PR_LINK)]
+    assert rebuilds == [(mention, "GATEWAY-LOOP")]
+    assert plan_requests == ([(BUILD, "uuid-child")] if marked else [])
+    assert adapter._store.is_superpowers(BUILD) is marked
+
+
+def test_github_pr_re_is_shared():
+    """One PR test for the tool and the webhook router (context: ``GITHUB_PR_RE``)."""
+    from hermes_linear import presentation
+
+    assert tools_attach.GITHUB_PR_RE is presentation.GITHUB_PR_RE

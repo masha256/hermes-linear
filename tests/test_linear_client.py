@@ -313,6 +313,49 @@ async def test_update_session_added_urls(fake, client):
         await client.update_session("sess-1", external_urls=urls, added_external_urls=urls)
 
 
+async def test_update_session_summary(fake, client):
+    fake.on("AgentSessionUpdate", {"data": {"agentSessionUpdate": {"success": True}}})
+    await client.update_session("sess-1", summary="t")
+    (call,) = fake.gql_calls("AgentSessionUpdate")
+    assert call.variables == {"id": "sess-1", "input": {"summary": "t"}}
+
+
+async def test_presentation_snapshot_shape(fake, client):
+    fake.on("PresentationSnapshot", {"data": {"issue": {
+        "documents": {"nodes": [
+            {"title": "Spec: Design", "creator": {"id": APP_USER}},
+            {"title": "Notes", "creator": None},
+        ]},
+        "children": {"nodes": [
+            {"title": "T1 · a", "state": {"type": "started"},
+             "labels": {"nodes": [{"name": "Blocked"}, {"name": "bug"}]}},
+            {"title": "T2 · b", "state": None, "labels": None},
+        ]},
+        "attachments": {"nodes": [{"url": "https://github.com/a/b/pull/1"}, {"url": None}]},
+    }}})
+    snap = await client.presentation_snapshot("iss-1")
+    assert snap == {
+        "documents": [{"title": "Spec: Design", "creator_id": APP_USER},
+                      {"title": "Notes", "creator_id": None}],
+        "children": [{"title": "T1 · a", "state_type": "started", "labels": ["Blocked", "bug"]},
+                     {"title": "T2 · b", "state_type": None, "labels": []}],
+        "attachments": ["https://github.com/a/b/pull/1"],
+    }
+    (call,) = fake.gql_calls("PresentationSnapshot")
+    assert call.variables == {"id": "iss-1"}
+    q = " ".join(call.json["query"].split())
+    assert "children(first: 250)" in q
+    for part in ("documents", "creator { id }", "state { type }", "labels { nodes { name } }",
+                 "attachments { nodes { url } }"):
+        assert part in q
+
+
+async def test_presentation_snapshot_missing_issue_raises(fake, client):
+    fake.on("PresentationSnapshot", {"data": {"issue": None}})
+    with pytest.raises(LinearError):
+        await client.presentation_snapshot("iss-gone")
+
+
 async def test_update_session_noop_without_fields(fake, client):
     await client.update_session("sess-1")
     assert fake.gql_calls("AgentSessionUpdate") == []

@@ -69,9 +69,17 @@ class ResolveControl:
 
 @dataclass(frozen=True)
 class Interrupt:
-    """Stop the running turn of an agent session."""
+    """Stop the running turn of an agent session, like Linear's Stop (one "Stopped.").
+
+    ``only_if_busy``: un-delegation; skipped when the session has nothing in flight or
+    queued (the adapter checks the engine, the router can't).
+    ``quiet`` (R21): un-delegation; the turn stops but nothing is posted. Linear's own stop
+    signal follows (~0.9 s, live test 2026-12-16) and that one gets the "Stopped.".
+    """
 
     agent_session_id: str
+    only_if_busy: bool = False
+    quiet: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,6 +106,23 @@ class SetMode:
     issue_id: str
     mode: str
     generation: int
+
+
+@dataclass(frozen=True)
+class SetTitle:
+    """Set the agent session's Workbench title once (RET-308 §2); never blocks the turn."""
+
+    agent_session_id: str
+    text: str
+
+
+@dataclass(frozen=True)
+class LinkPR:
+    """Link a GitHub PR attached to ``issue_id`` on the ticket's newest delegation session,
+    and rebuild that session's plan if it is a superpowers session (RET-308 §3.2)."""
+
+    issue_id: str
+    url: str
 
 
 @dataclass(frozen=True)
@@ -134,6 +159,8 @@ Decision = Union[
     Refuse,
     Reply,
     SetMode,
+    SetTitle,
+    LinkPR,
     AwaitDelegation,
     Fatal,
     Ignore,
@@ -147,9 +174,11 @@ __all__ = [
     "Fatal",
     "Ignore",
     "Interrupt",
+    "LinkPR",
     "Refuse",
     "Reply",
     "ResolveControl",
     "SetMode",
+    "SetTitle",
     "StartTurn",
 ]

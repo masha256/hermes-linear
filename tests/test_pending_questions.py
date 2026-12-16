@@ -662,6 +662,42 @@ async def test_prose_answers_pending_clarify(env, session_env):
     assert not any(c["type"] == "elicitation" for _, c, *_ in client.activities[before:])
 
 
+async def test_pending_long_choice_answer_turn_text(env, session_env):
+    """Spec §6: a click on a numbered (shortened) option answers with the full choice."""
+    a, client, gw, store, order = env
+    long = "x" * 300
+    n = await _pending_clarify(a, client, gw, session_env, choices=(long, "b"))
+    options = [a_[3] for a_ in _session_acts(client) if a_[0] == "elicitation"][0]["options"]
+    assert len(options[0]["value"]) <= 256  # the click carries the shortened value
+    await deliver(a, prompted(D_SID, D_ISSUE, options[0]["value"], "act-ans"))
+    await settle(a)
+    assert len(gw.events) == n + 1
+    assert gw.events[-1].text.endswith(f'Answer to "Workflow framework?": {long}')
+    assert store.control("clar-1") is None
+
+
+async def test_repost_long_choices_keeps_numbered_values_and_list(env, session_env):
+    """Spec §6 + controller ruling: the re-post offers the same shortened values and also
+    carries the numbered full-choice list under its pointer body."""
+    a, client, gw, store, order = env
+    long = "x" * 300
+    await _delegated(a, gw, session_env)
+    await a.send_clarify(D_CHAT, "Which plan?", [long, "b"], "clar-1", "sk", metadata=META)
+    original = _session_acts(client)[-1]
+    await a.retire_clarify_card("clar-1", "expired")
+    await settle(a)
+    await a.send(D_CHAT, "done", metadata=META)
+    await settle(a)
+    acts = _session_acts(client)
+    assert acts[-2][:2] == ("response", "done")
+    repost = acts[-1]
+    assert repost[0] == "elicitation" and repost[2] == "select"
+    assert repost[3] == original[3]  # same option values as the original post
+    assert all(len(o["value"]) <= 256 for o in repost[3]["options"])
+    assert repost[1] == f"{outbound_mod.REPOST_CLARIFY_TEXT}\n\n1. {long}\n2. b"
+    assert _asked_once(client, original)
+
+
 async def test_live_answer_unchanged(env, session_env, monkeypatch):
     a, client, gw, store, order = env
     got = []

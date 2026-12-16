@@ -36,7 +36,11 @@ Q8, Q10).
   again right after each (same row, ``_repost_pending``) under a one-line pointer body: the
   original elicitation stays in the thread, so re-sending its text would duplicate it.
 * Tool events from ``hooks.py`` (already on the loop): start/finish actions with the fast-tool
-  skip, todo -> plan, and the session link.
+  skip, todo -> plan, and the session link. RET-308: a finished ``skill_view`` of
+  manage-superpowers (``success: true``) or an ``ok`` sync/task-state result marks the
+  session and queues a
+  ticket-derived plan rebuild (``presentation.PlanRebuilder``), and a marked session's todo
+  writes no plan.
 
 Writers: ``responses`` go through ``adapter._writer`` (its failure marks the adapter degraded,
 §8.6); everything else goes through ``adapter._activity_writer`` and is only logged on failure.
@@ -63,6 +67,7 @@ from gateway.platforms.event import ProcessingOutcome
 from . import questions, renderer, tool_approval
 from . import sessions_open as sessions_open_mod  # grant path, stubbable in tests
 from .constants import ACK_TIMEOUT_S, FAST_TOOL_SKIP_S, HEARTBEAT_S, TYPING_MIN_INTERVAL_S
+from .presentation import REBUILD_TOOLS, SKILL_NAME_SUFFIX
 from .router import _session_key as router_session_key  # the chat id a session routes to
 from .turns import STOPPED_TEXT, Key, Turn
 
@@ -218,6 +223,9 @@ class Outbound:
         self.url_set = _Bounded()  # agent sessions whose link was set
         self.retired_stops = _Bounded()  # synthesized stop ids already handled
         self.stop_skipped = _Bounded()  # stopped turn mids whose Stopped. a response replaced
+        # R21: agent sessions stopped quietly by un-delegation; their stop completion posts
+        # nothing until Linear's stop signal (or a new turn) removes them.
+        self.quiet_stop = _Bounded()
         self.writes = _SessionWrites(lambda coro: self.a._spawn(coro))
         self.elicited: dict[str, dict[str, str]] = {}  # agent session -> {request id: turn mid}
 
@@ -236,21 +244,28 @@ class Outbound:
 
     # Synchronous: the write is queued (in order) when called; await the future for the result.
 
-    def _post(self, sid: str, content: dict, **kw) -> asyncio.Future:
+    def _post(self, sid: str, content: dict, *, commentary: bool = False, **kw) -> asyncio.Future:
+        """Queue an activity. ``commentary``: agent commentary, a ``response`` with
+        ``signal="continue"`` (RET-308 §4) that is held back like a thought."""
         writer = self.a._activity_writer
         if writer is None:
             return _done(False)
-        if self._suppressed(sid, content):
+        if self._suppressed(sid, content, commentary=commentary):
             log.debug("linear: %s for session %s dropped (elicitation pending)",
                       content.get("type"), sid)
             return _done(True)
+        if commentary:
+            kw["signal"] = "continue"
         self.typing_at.put(sid, self.clock())
         return self.writes.submit(sid, lambda: writer.post(sid, content, **kw))
 
-    def _suppressed(self, sid: str, content: dict) -> bool:
-        """True while an elicitation of ``sid`` is pending: a thought or action posted now
-        would supersede it and hide Linear's select input (on the loop: store access)."""
-        return content.get("type") in ("thought", "action") and bool(self._live_controls(sid))
+    def _suppressed(self, sid: str, content: dict, *, commentary: bool = False) -> bool:
+        """True while an elicitation of ``sid`` is pending: a thought, action or commentary
+        posted now would supersede it and hide Linear's select input (on the loop: store
+        access). The turn's real response and errors still post."""
+        held = content.get("type") in ("thought", "action") or (
+            commentary and content.get("type") == "response")
+        return held and bool(self._live_controls(sid))
 
     def _live_controls(self, sid: str) -> dict[str, str]:
         """The controls elicited for ``sid`` that are still pending (row present in either
@@ -342,15 +357,20 @@ class Outbound:
                         chat_id, md.get("thread_id"))
             return SendResult(success=False, error=NO_SESSION)
         kind = self._classify(target, reply_to, md)
+        if kind == "thought" and target.via == "reply_to_message_id" and md.get("_interim_send"):
+            # RET-308 §4: only agent commentary carries reply_to_message_id; gateway status
+            # notices (heartbeat, stuck warning, approval text) never do (verified, spec §9).
+            # A streamed preview (expect_edits, unsupported) stays a thought.
+            kind = "commentary"
         body = str(content or "")
         if not body.strip():
             return SendResult(success=True, message_id=f"{target.sid}:empty")
-        if (kind == "thought" and target.mid in self.responded
+        if (kind in ("thought", "commentary") and target.mid in self.responded
                 and not self._other_turn_busy(target.sid, target.mid)):
             # I1: a status/interim thought after the response would flip the Linear session
             # back to active, even while the answered turn itself is still finishing.
-            log.debug("linear: thought for answered turn %s dropped (no other turn of "
-                      "session %s in flight)", target.mid, target.sid)
+            log.debug("linear: %s for answered turn %s dropped (no other turn of "
+                      "session %s in flight)", kind, target.mid, target.sid)
             return SendResult(success=True, message_id=f"{target.sid}:dropped:{target.mid}")
         if kind in ("response", "more"):
             first = kind == "response"
@@ -362,11 +382,12 @@ class Outbound:
             self._repost_pending(target.sid)
             ok = await fut
             kind = "response"
+        elif kind == "commentary":
+            # Kept as the turn-end fallback (I3); never recorded in ``responded``, so the
+            # turn's final is still its first real response.
+            self.last_thought.put(target.mid, body)
+            ok = await self._post(target.sid, renderer.response(body), commentary=True)
         else:
-            if kind == "thought" and target.via == "reply_to_message_id":
-                # Only commentary carries reply_to_message_id; gateway status notices
-                # (heartbeat, stuck warning) never become the turn-end fallback (I3).
-                self.last_thought.put(target.mid, body)
             builder = renderer.error if kind == "error" else renderer.thought
             ok = await self._post(target.sid, builder(body))
         if not ok:
@@ -411,6 +432,10 @@ class Outbound:
         return stop_ids
 
     def _answer_stopped(self, mid: str, sid: str) -> None:
+        if sid in self.quiet_stop:  # R21: answered (no fallback, no error), nothing posted
+            self.responded.add(mid)
+            log.debug("linear: quiet stop of session %s: no reply", sid)
+            return
         if mid in self.responded:
             self.stop_skipped.add(mid)  # answered, unless that response write fails
             return
@@ -513,11 +538,17 @@ class Outbound:
                 ) -> asyncio.Future:
         """Queue the elicitation of a control (the original post and the re-post): approvals
         offer ``renderer.approval_options()`` narrowed to ``choices``; a clarify offers its
-        choices, and no select at all when it has none."""
+        choices, and no select at all when it has none. Spec §6: a clarify choice over
+        ``renderer.OPTION_VALUE_MAX`` chars numbers and cuts the whole set
+        (``renderer.select_values``) and appends the full choices to the body as a
+        numbered list, on the re-post too (its pointer alone would leave them cut)."""
         if kind == "approval":
             options = [o for o in renderer.approval_options() if o["value"] in choices]
         else:
-            options = [{"label": v, "value": v} for v in choices]
+            values = renderer.select_values(choices)
+            options = [{"label": v, "value": v} for v in values]
+            if values != [str(c) for c in choices]:
+                question += "\n\n" + "\n".join(f"{i}. {c}" for i, c in enumerate(choices, 1))
         kw: dict[str, Any] = {}
         if kind == "approval" or options:
             kw = {"signal": "select", "signal_metadata": {"options": options}}
@@ -738,8 +769,11 @@ class Outbound:
             log.debug("linear: tool event %s for answered turn %s dropped", name, t.mid)
             return
         self._session_link(t.sid, ev.get("session_id"))
+        if phase == "finish":
+            self._superpowers_triggers(name, t, ev)
         if name in _TODO_TOOLS:
-            if phase == "finish":
+            # A superpowers session's plan comes from the ticket (RET-308 §1.1).
+            if phase == "finish" and not self._is_superpowers(t.sid):
                 plan = renderer.plan_from_todos(_todos(ev.get("args"), ev.get("result")))
                 self._update_plan(t.sid, plan)
             return
@@ -772,6 +806,77 @@ class Outbound:
         if writer is not None and plan is not None:
             self.writes.submit(sid, lambda: writer.update_plan(sid, plan))
 
+    # ------------------------------------------------------------ superpowers plan (RET-308)
+
+    def _is_superpowers(self, sid: str) -> bool:
+        store = self.a._store
+        try:
+            return store is not None and store.is_superpowers(sid)
+        except Exception as exc:  # noqa: BLE001 - store error: keep today's todo plan
+            log.warning("linear: superpowers mark of session %s unreadable: %s", sid,
+                        type(exc).__name__)
+            return False
+
+    def _superpowers_triggers(self, name: str, t: Target, ev: dict) -> None:
+        """Spec §1.1/§1.2: a successful ``skill_view`` of manage-superpowers (not an error
+        status, and a JSON result with ``success: true``) or an ``ok`` sync/task-state result
+        marks the session and rebuilds its plan. Never raises: a presentation write must not
+        break the tool event."""
+        try:
+            if name == "skill_view":
+                args = ev.get("args")
+                skill = args.get("name") if isinstance(args, dict) else None
+                if (skill is None or not str(skill).endswith(SKILL_NAME_SUFFIX)
+                        or ev.get("status") == "error"
+                        or not _result_true(ev.get("result"), "success")):
+                    return
+            elif not (name in REBUILD_TOOLS and _result_true(ev.get("result"), "ok")):
+                return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("linear: superpowers plan trigger for session %s failed: %s", t.sid,
+                        type(exc).__name__)
+            return
+        self.mark_and_rebuild(t)
+
+    def mark_and_rebuild(self, t: Target) -> None:
+        """Mark ``t.sid`` as a superpowers session, then ``rebuild_plan(t)``: what a sync
+        tool does to the turn's session (RET-308 §1.1, Ruling R6; a PR attach never marks,
+        Ruling R16). Synchronous, on the loop. Never raises: any error is one WARNING with
+        the sid and exception type. No stored session row: nothing is marked or rebuilt."""
+        try:
+            store = self.a._store
+            session = store.session(t.sid) if store is not None else None
+            if store is None or session is None:
+                return
+            store.mark_superpowers(t.sid, session.issue_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("linear: superpowers plan trigger for session %s failed: %s", t.sid,
+                        type(exc).__name__)
+            return
+        self.rebuild_plan(t)
+
+    def rebuild_plan(self, t: Target) -> None:
+        """Queue a plan rebuild for ``t.sid`` and for the ticket's newest delegation
+        session (a sync from an @mention thread also updates the build's own checklist),
+        each only if it is already a superpowers session: an ordinary session keeps its
+        todo plan (Ruling R16; a PR attach calls this directly). Synchronous, on the loop.
+        Never raises: any error is one WARNING with the sid and exception type."""
+        try:
+            store = self.a._store
+            session = store.session(t.sid) if store is not None else None
+            if store is None or session is None:
+                return
+            plans = self.a.plans
+            if store.is_superpowers(t.sid):
+                plans.request(t.sid, session.issue_id)
+            newest = store.newest_delegation_session(session.issue_id)
+            if (newest is not None and newest.agent_session_id != t.sid
+                    and store.is_superpowers(newest.agent_session_id)):
+                plans.request(newest.agent_session_id, session.issue_id)
+        except Exception as exc:  # noqa: BLE001 - a presentation write never fails a caller
+            log.warning("linear: plan rebuild request for session %s failed: %s", t.sid,
+                        type(exc).__name__)
+
     def _session_link(self, sid: str, hermes_session_id: str | None) -> None:
         settings = self.a._settings
         template = settings.session_url if settings is not None else ""
@@ -781,6 +886,18 @@ class Outbound:
         self.url_set.add(sid)
         url = template.replace("{session_id}", str(hermes_session_id))
         self.writes.submit(sid, lambda: writer.set_external_url(sid, SESSION_LINK_LABEL, url))
+
+
+def _result_true(result: Any, key: str) -> bool:
+    """True when a tool's JSON string result is a dict with ``key: true`` (``ok`` for the
+    plugin tools via plugin.tool_handler, ``success`` for Hermes's skill_view)."""
+    if not isinstance(result, str):
+        return False
+    try:
+        parsed = json.loads(result)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and parsed.get(key) is True
 
 
 def _todos(args: Any, result: Any) -> list | None:

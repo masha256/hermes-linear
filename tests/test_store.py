@@ -622,3 +622,49 @@ def test_existing_db_gains_table(tmp_path):
         assert s.documents_by("T1") == {"d1"}
     finally:
         s.close()
+
+
+# -- superpowers sessions (RET-308 §1.1) -------------------------------------
+
+
+def test_superpowers_mark_survives_reopen(tmp_path):
+    path = tmp_path / "sp.db"
+    s = Store.open(path)
+    assert s.is_superpowers("S1") is False
+    s.mark_superpowers("S1", "I1")
+    s.mark_superpowers("S1", "I1")  # idempotent
+    s.close()
+    s = Store.open(path)
+    try:
+        assert s.is_superpowers("S1") is True
+        assert s.is_superpowers("S2") is False
+    finally:
+        s.close()
+
+
+def test_existing_db_gains_superpowers_table(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    old_schema = store_mod._SCHEMA.split("CREATE TABLE IF NOT EXISTS superpowers_sessions")[0]
+    conn = sqlite3.connect(path)
+    conn.executescript(old_schema)
+    conn.execute(f"PRAGMA user_version = {store_mod.SCHEMA_VERSION}")
+    conn.commit()
+    conn.close()
+    s = Store.open(path)
+    try:
+        s.mark_superpowers("S1", "I1")
+        assert s.is_superpowers("S1") is True
+    finally:
+        s.close()
+
+
+def test_newest_delegation_session(store):
+    assert store.newest_delegation_session("I1") is None
+    store.record_session("D-old", "I1", None, "delegation")
+    store.record_session("D-new", "I1", None, "delegation")
+    store.record_session("M1", "I1", "c1", "mention")  # newer, but not a delegation
+    store.record_session("D-other", "I2", None, "delegation")  # another ticket
+    store.record_session("D-old", "I1", None, "delegation")  # re-recorded: keeps its age
+    row = store.newest_delegation_session("I1")
+    assert row is not None and row.agent_session_id == "D-new" and row.kind == "delegation"

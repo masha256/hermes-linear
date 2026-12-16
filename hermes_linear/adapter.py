@@ -35,10 +35,11 @@ from .constants import ACK_TIMEOUT_S, LISTENER_ERROR_KEY
 from .linear_client import LinearClient
 from .listener import ListenerProtocolError, ProfileEndpoint, error_text, get_listener
 from .outbound import Outbound, media_text
-from .models import (AddContext, AwaitDelegation, Fatal, Ignore, Interrupt, Refuse,
-                     Reply, ResolveControl, SetMode, StartTurn)
+from .presentation import PlanRebuilder, add_pr_link
+from .models import (AddContext, AwaitDelegation, Fatal, Ignore, Interrupt, LinkPR, Refuse,
+                     Reply, ResolveControl, SetMode, SetTitle, StartTurn)
 from .router import RouterContext, route
-from .sessions_open import SessionOpener
+from .sessions_open import SessionOpener, write_session_title
 from .settings import (
     GLOBAL_ALLOWLIST_WARNING, Settings, SettingsError, load_scoped_settings, only_global_allowlist,
 )
@@ -126,6 +127,7 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             enqueue=self._enqueue_turn, submit=self._submit,
             wait_override=lambda: self.delegation_wait_s, spawn=self._spawn)
         self.outbound = Outbound(self)
+        self.plans = PlanRebuilder(self)  # RET-308 superpowers plan, on outbound.writes
 
     last_outcome = property(lambda self: self.turns.last_outcome)
 
@@ -524,10 +526,28 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self.opener.drop_pending(store.controls_for_issue(d.issue_id))
         elif isinstance(d, ResolveControl):
             await self.opener.resolve_control(d)
+        elif isinstance(d, SetTitle):  # RET-308 §2: spawned; waits (bounded) for the turn's ack
+            if self._client is not None:
+                ack = self.turns.ack_for(d.agent_session_id)  # the preceding StartTurn's
+                self._spawn(write_session_title(self._client, d.agent_session_id, d.text, ack))
+        elif isinstance(d, LinkPR):
+            self._link_pr(d)
         elif isinstance(d, Interrupt):
+            sid = d.agent_session_id
+            if d.only_if_busy and not self.turns.has_work(sid):
+                log.debug("linear: un-delegation: session %s idle, nothing to stop", sid)
+                return  # RET-308 §5.2: an idle session gets no "Stopped."
             # Drop pending questions first: the stop's own response must not re-post them.
-            self.opener.drop_pending(self._session_controls(d.agent_session_id))
-            self.turns.interrupt(d.agent_session_id)
+            self.opener.drop_pending(self._session_controls(sid))
+            if not d.quiet:
+                # R21: Linear's stop signal (or any other stop) gets the reply: a quiet
+                # un-delegation stop still pending is answered after all.
+                self.outbound.quiet_stop.pop(sid, None)
+            elif not self.turns.loud_stop_pending(sid):
+                # Before interrupting, so the gateway-stop completion sees it. A stop signal
+                # already pending (it came first) keeps its answer.
+                self.outbound.quiet_stop.add(sid)
+            self.turns.interrupt(sid, quiet=d.quiet)
         elif isinstance(d, Refuse):
             await self._post_ack(d.agent_session_id, renderer.error(d.text))
         elif isinstance(d, Reply):
@@ -543,6 +563,31 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         else:  # pragma: no cover - exhaustive over models.Decision
             log.warning("linear: unknown decision %s", type(d).__name__)
 
+    def _link_pr(self, d: LinkPR) -> None:
+        """RET-308 §3.2: put the PR on the ticket's newest delegation session (spawned,
+        bounded, never raises) and, only if that session is already a superpowers session,
+        rebuild its plan. The webhook never marks a session. No delegation session: no-op."""
+        store = self._store
+        if store is None:
+            return
+        sid: str | None = None
+        try:
+            newest = store.newest_delegation_session(d.issue_id)
+            if newest is None:
+                return
+            sid = newest.agent_session_id
+            if self._client is not None:
+                self._spawn(add_pr_link(self._client, sid, d.url))
+            if store.is_superpowers(sid):
+                self.plans.request(sid, d.issue_id)
+        except Exception as exc:  # noqa: BLE001 - a presentation write never fails an event
+            if sid is not None:
+                log.warning("linear: PR link for session %s failed: %s", sid,
+                            type(exc).__name__)
+            else:
+                log.warning("linear: PR link for issue %s failed before its session was "
+                            "known (session lookup): %s", d.issue_id, type(exc).__name__)
+
     def _session_controls(self, agent_session_id: str) -> list:
         store = self._store
         session = store.session(agent_session_id) if store is not None else None
@@ -553,9 +598,24 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     # ------------------------------------------------------------ turn engine glue
 
-    async def _enqueue_turn(self, d: StartTurn, *, human: bool = False) -> None:
+    async def _enqueue_turn(self, d: StartTurn, *, human: bool = False) -> asyncio.Task:
         self.opener.cancel_delegation_timer(d.issue_id)
-        self.turns.enqueue(d, human=human)
+        self.outbound.quiet_stop.pop(d.agent_session_id, None)  # R21: a new turn is answered
+        task = self.turns.enqueue(d, human=human)
+        self._restore_plan(d.agent_session_id, d.issue_id)
+        return task
+
+    def _restore_plan(self, sid: str, issue_id: str) -> None:
+        """Linear clears a session's plan when a human prompts it (live test, RET-321), so
+        a superpowers session's checklist is rebuilt at the start of every turn, on the
+        session's write queue. Never fails the turn."""
+        store = self._store
+        try:
+            if store is not None and store.is_superpowers(sid):
+                self.plans.request(sid, issue_id)
+        except Exception as exc:  # noqa: BLE001 - a presentation write never fails a turn
+            log.warning("linear: plan rebuild for session %s failed: %s", sid,
+                        type(exc).__name__)
 
     async def _post_ack(self, sid: str, content: dict, **kw) -> bool:
         return bool(self._ack_writer) and await self._ack_writer.post(sid, content, **kw)

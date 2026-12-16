@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, Sequence
 
 from .constants import RESULT_PREVIEW
 from .linear_client import LinearError
@@ -22,6 +22,8 @@ PARAMETER_MAX = 120
 PLAN_MAX_ITEMS = 100
 PLAN_CONTENT_MAX = 10_000
 ELLIPSIS = "…"
+# Linear refuses a select option value over 256 chars (INPUT_ERROR, spec §6).
+OPTION_VALUE_MAX = 256
 
 # Only these activity types may be posted ephemerally (Linear rejects the rest).
 EPHEMERAL_TYPES = frozenset({"thought", "action"})
@@ -84,6 +86,28 @@ def parse_approval_answer(text: str) -> str | None:
         if answer == value.casefold() or answer == label.casefold():
             return value
     return None
+
+
+# ---------------------------------------------------------------- clarify selects
+
+def select_values(choices: Sequence[str]) -> list[str]:
+    """Spec §6: the select option values of a clarify. Linear refuses a value over
+    ``OPTION_VALUE_MAX`` chars, so when any choice is longer the WHOLE set becomes
+    ``"<i>. <choice>"`` (1-based), each cut to the limit with ``…``. The number prefix
+    keeps the shortened values distinct. Otherwise the choices are returned unchanged."""
+    choices = [str(c) for c in choices]
+    if all(len(c) <= OPTION_VALUE_MAX for c in choices):
+        return choices
+    return [_cap(f"{i}. {c}", OPTION_VALUE_MAX) for i, c in enumerate(choices, 1)]
+
+
+def full_choice(answer: str, choices: Sequence[str]) -> str:
+    """Map an answer equal to one of ``select_values(choices)`` back to its full choice;
+    any other answer (typed prose) is returned unchanged."""
+    for value, choice in zip(select_values(choices), choices):
+        if answer == value:
+            return str(choice)
+    return answer
 
 
 # ---------------------------------------------------------------- plan

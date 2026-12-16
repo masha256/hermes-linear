@@ -76,6 +76,22 @@ class FakeClient:
         self.activity_delay: dict[str, float] = {}  # agent session id -> seconds
         self.snapshot_delay = 0.0
         self.issues: dict[str, dict] = {}  # issue_get by id (task sub-ticket guard)
+        self.fail_update = False  # update_session raises (RET-308 session title)
+        self.update_delay = 0.0  # update_session hangs this long (RET-308 title bound)
+        self.updates_done: list[tuple] = []  # update_session calls that completed
+        self.links: list[tuple] = []  # update_session(added_external_urls=...) (RET-308 §3)
+
+    async def update_session(self, sid, *, plan=None, external_urls=None,
+                             added_external_urls=None, summary=None):
+        if added_external_urls is not None:
+            self.links.append((sid, added_external_urls))
+        self.calls.append(("update_session", sid, summary))
+        self.order.append(("update_session", sid, summary))
+        if self.fail_update:
+            raise RuntimeError("secret detail")
+        if self.update_delay:
+            await asyncio.sleep(self.update_delay)
+        self.updates_done.append((sid, summary))
 
     async def issue_get(self, issue_id):
         self.calls.append(("issue_get", issue_id))
@@ -268,7 +284,7 @@ def test_allow_all_env_prefix():
 async def test_ack_posted_before_handle_message(env):
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
-    kinds = [o[0] for o in order]
+    kinds = [o[0] for o in order if o[0] != "update_session"]  # the title is off-path
     assert kinds[:2] == ["activity", "handle"]
     assert order[0] == ("activity", "thought", "On it")
     sid, content, ephemeral, *_ = client.activities[0]
@@ -440,6 +456,110 @@ async def test_interrupt_drops_queued_turns(env):
     assert [e.text for e in gw.events if e.text != "/stop"] == [gw.events[0].text]
 
 
+# ------------------------------------- dismissal / un-delegation (RET-308 §5.1, §5.2)
+
+
+def undelegated_event(issue=D_ISSUE):
+    ev = copy.deepcopy(ISSUE_DELEGATED)
+    ev["data"]["id"] = issue
+    ev["data"].pop("delegateId", None)
+    ev["data"].pop("delegate", None)
+    ev["updatedFrom"] = {"delegateId": APP}
+    return ev
+
+
+def dismissal(sid=D_SID, issue=D_ISSUE):
+    ev = prompted(sid, issue, "", "act-dismiss")
+    ev["action"] = "updated"
+    ev["agentSession"]["dismissedAt"] = "2026-12-14T10:00:00.000Z"
+    return ev
+
+
+async def test_has_work_inflight_and_queued(env):
+    a, client, gw, store, order = env
+    assert a.turns.has_work(D_SID) is False
+    await deliver(a, DELEGATION)
+    assert a.turns.has_work(D_SID) is True  # in flight
+    await deliver(a, prompted(D_SID, D_ISSUE, "more", "act-2"))  # queued behind it
+    a.turns.inflight.clear()  # only the queued turn is left
+    assert a.turns.has_work(D_SID) is True
+    a.turns.queues.clear()
+    assert a.turns.has_work(D_SID) is False
+    assert a.turns.has_work("someone-else") is False
+
+
+async def test_undelegation_of_idle_session_posts_nothing(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    await complete(a, gw.events[0])
+    n_events, n_acts = len(gw.events), len(client.activities)
+    await deliver(a, undelegated_event())
+    assert store.ticket(D_ISSUE).mode == "untouched"
+    assert len(gw.events) == n_events  # no /stop
+    assert len(client.activities) == n_acts  # no "Stopped."
+
+
+async def test_undelegation_of_busy_session_stops_quietly(env):
+    """Live test (2026-12-16): Linear's own stop signal arrives ~0.9 s after the delegate is
+    removed and only an activity posted after it ends ``stopping``. So un-delegation stops
+    the run and posts nothing; the stop signal gets the "Stopped." (RET-308 §5.2, R21)."""
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    n = len(client.activities)
+    await deliver(a, undelegated_event())
+    assert gw.events[-1].text == "/stop"
+    await a.send(f"{D_ISSUE}:1", "⚡ Stopped.", reply_to=gw.events[-1].message_id,
+                 metadata={"notify": True})
+    await complete(a, gw.events[0], ProcessingOutcome.CANCELLED)
+    await a.wait_idle()
+    assert client.activities[n:] == []
+    assert not a.turns.has_work(D_SID)
+
+
+async def test_dismissal_of_unknown_session_answers_once(env):
+    """R20: a dismissal event is a plain stop: no turn, one "Stopped." so Linear can end it."""
+    a, client, gw, store, order = env
+    await deliver(a, dismissal("never-seen", "issue-never-seen"))
+    await a.wait_idle()
+    assert gw.events == []
+    assert [(s, c) for s, c, *_ in client.activities] == [
+        ("never-seen", {"type": "response", "body": "Stopped."})]
+
+
+async def test_dismissal_of_idle_session_answers_once(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    await complete(a, gw.events[0])
+    n_acts = len(client.activities)
+    await deliver(a, dismissal())
+    await a.wait_idle()
+    assert [c.get("body") for s, c, *_ in client.activities[n_acts:]] == ["Stopped."]
+
+
+async def test_new_turn_clears_quiet_stop(env):
+    """R21: a quiet un-delegation stop that no stop signal followed leaves the session in
+    ``outbound.quiet_stop``; a new turn clears it, so a later Stop of that turn is answered."""
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    await deliver(a, undelegated_event())
+    await a.send(f"{D_ISSUE}:1", "⚡ Stopped.", reply_to=gw.events[-1].message_id,
+                 metadata={"notify": True})
+    await complete(a, gw.events[0], ProcessingOutcome.CANCELLED)
+    await a.wait_idle()
+    assert D_SID in a.outbound.quiet_stop  # no stop signal came
+    await deliver(a, prompted(D_SID, D_ISSUE, "again", "act-2"))
+    assert D_SID not in a.outbound.quiet_stop
+    turn = gw.events[-1]
+    assert turn.text.endswith("again")
+    n = len(client.activities)
+    await deliver(a, prompted(D_SID, D_ISSUE, "", "act-stop-3", signal="stop"))
+    await a.send(f"{D_ISSUE}:1", "⚡ Stopped.", reply_to=gw.events[-1].message_id,
+                 metadata={"notify": True})
+    await complete(a, turn, ProcessingOutcome.CANCELLED)
+    await a.wait_idle()
+    assert [c.get("body") for s, c, *_ in client.activities[n:]] == ["Stopped."]
+
+
 # ------------------------------------------------------- delegation timer
 
 
@@ -507,7 +627,7 @@ async def test_toplevel_comment_on_delegated_is_context_not_a_session(env):
     comment["data"]["issue"]["id"] = D_ISSUE
     await deliver(a, comment)
     assert len(gw.events) == 1
-    assert not [c for c in client.calls if "session" in c[0]]
+    assert not [c for c in client.calls if "session" in c[0] and c[0] != "update_session"]
     assert [s.agent_session_id for s in store.sessions_for_issue(D_ISSUE)] == [D_SID]
     assert not [x for x in client.activities if x[0] != D_SID]
     await deliver(a, prompted(D_SID, D_ISSUE, "next", "act-2"))
@@ -1037,3 +1157,281 @@ async def test_human_task_titled_child_still_delegates(task_env):
     await deliver(a, ev)
     assert responses(client) == [] and len(gw.events) == 1
     assert store.ticket(D_ISSUE).mode == "delegated"
+
+
+# ------------------------------------------- session title (RET-308 §2)
+
+
+def title_writes(client):
+    return [c[1:] for c in client.calls if c[0] == "update_session"]
+
+
+D_TITLE = f"RET-62 · {DELEGATION['agentSession']['issue']['title']}"
+
+
+async def test_set_title_written_after_ack(env):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    assert title_writes(client) == [(D_SID, D_TITLE)]
+    ack = order.index(("activity", "thought", "On it"))
+    assert order.index(("update_session", D_SID, D_TITLE)) > ack
+    assert len(gw.events) == 1
+
+
+async def test_set_title_waits_for_delayed_ack(env):
+    a, client, gw, store, order = env
+    client.activity_delay[D_SID] = 0.2  # the turn's "On it" ack is slow
+    await deliver(a, DELEGATION)
+    ack = order.index(("activity", "thought", "On it"))
+    assert order.index(("update_session", D_SID, D_TITLE)) > ack
+    assert title_writes(client) == [(D_SID, D_TITLE)] and len(gw.events) == 1
+
+
+async def test_set_title_write_bounded(env, monkeypatch, caplog):
+    a, client, gw, store, order = env
+    monkeypatch.setattr(sessions_open_mod, "ACK_TIMEOUT_S", 0.05)
+    client.update_delay = 5.0  # the title write hangs
+    start = time.monotonic()
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, DELEGATION)
+    assert time.monotonic() - start < 2.0  # cancelled at the bound, not after 5 s
+    assert title_writes(client) == [(D_SID, D_TITLE)] and client.updates_done == []
+    assert len(gw.events) == 1  # the turn never waited for the title
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "title" in r.getMessage()]
+    assert len(warns) == 1 and D_SID in warns[0] and "TimeoutError" in warns[0]
+
+
+async def test_set_title_failure_logged_turn_runs(env, caplog):
+    a, client, gw, store, order = env
+    client.fail_update = True
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, DELEGATION)
+    assert len(gw.events) == 1  # the turn still started
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "title" in r.getMessage()]
+    assert len(warns) == 1
+    assert D_SID in warns[0] and "RuntimeError" in warns[0]
+    assert "secret detail" not in caplog.text and D_TITLE not in caplog.text
+
+
+async def test_mention_writes_no_title(env):
+    a, client, gw, store, order = env
+    await deliver(a, MENTION)
+    assert len(gw.events) == 1 and title_writes(client) == []
+
+
+async def test_delegation_wait_new_session_titled_once(env):
+    a, client, gw, store, order = env
+    await deliver(a, issue_delegated_event(), issue_delegated_event())
+    await asyncio.sleep(0.2)
+    await a.wait_idle()
+    title = "RET-61 · Test ticket for neo"
+    assert title_writes(client) == [("sess-issue", title)]
+    ack = order.index(("activity", "thought", "On it"))
+    assert order.index(("update_session", "sess-issue", title)) > ack
+    assert len(gw.events) == 1
+
+
+async def test_delegation_wait_title_waits_for_delayed_ack(env):
+    a, client, gw, store, order = env
+    client.activity_delay["sess-issue"] = 0.2  # the opened session's ack is slow
+    await deliver(a, issue_delegated_event())
+    await asyncio.sleep(0.1)
+    await a.wait_idle()
+    title = "RET-61 · Test ticket for neo"
+    ack = order.index(("activity", "thought", "On it"))
+    assert order.index(("update_session", "sess-issue", title)) > ack
+    assert title_writes(client) == [("sess-issue", title)] and len(gw.events) == 1
+
+
+async def test_delegation_wait_reused_session_not_titled(env):
+    a, client, gw, store, order = env
+    client.app_sessions = [{"id": "sess-old"}]
+    await deliver(a, issue_delegated_event())
+    await asyncio.sleep(0.2)
+    await a.wait_idle()
+    assert len(gw.events) == 1 and title_writes(client) == []
+
+
+async def test_delegation_wait_title_failure_turn_runs(env, caplog):
+    a, client, gw, store, order = env
+    client.fail_update = True
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, issue_delegated_event())
+        await asyncio.sleep(0.2)
+        await a.wait_idle()
+    assert len(gw.events) == 1
+    assert "sess-issue" in caplog.text and "RuntimeError" in caplog.text
+
+
+async def test_declined_task_ticket_timer_path_not_titled(task_env):
+    a, client, gw, store, order = task_env
+    issue = ISSUE_DELEGATED["data"]["id"]
+    client.issues[issue] = task_issue(issue)
+    up = issue_delegated_event()
+    up["data"]["title"] = "T1 · Alpha"
+    await deliver(a, up)
+    await asyncio.sleep(0.2)
+    await a.wait_idle()
+    assert responses(client) == [("sess-issue", TASK_TEXT)] and title_writes(client) == []
+
+
+# ------------------------------------- PR attachment webhook (RET-308 §3.2)
+
+
+PR_URL = "https://github.com/x/y/pull/12"
+PR_LINK = [{"label": "Pull request", "url": PR_URL}]
+
+
+def pr_attachment(issue=D_ISSUE, url=PR_URL):
+    return {
+        "type": "Attachment", "action": "create", "createdAt": "2026-11-21T21:00:00Z",
+        "webhookId": "wh-att", "actor": {"id": HUMAN, "name": "Test User", "type": "user"},
+        "data": {"id": "A1", "issueId": issue, "title": "PR #12", "url": url,
+                 "updatedAt": "t"},
+    }
+
+
+@pytest.fixture
+def plan_requests(env, monkeypatch):
+    a = env[0]
+    seen: list[tuple] = []
+    monkeypatch.setattr(a.plans, "request", lambda sid, issue: seen.append((sid, issue)))
+    return seen
+
+
+async def test_pr_attachment_links_newest_delegation_session(env, plan_requests):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.record_session("sess-d-new", D_ISSUE, None, "delegation")  # re-delegated since
+    await deliver(a, pr_attachment())
+    assert client.links == [("sess-d-new", PR_LINK)]
+    assert plan_requests == []  # not a superpowers session
+    assert store.is_superpowers("sess-d-new") is False  # the webhook never marks
+    assert any(i.kind == "attachment" for i in store.pending_context(D_ISSUE))  # AddContext too
+
+
+async def test_pr_attachment_rebuilds_superpowers_session(env, plan_requests):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.mark_superpowers(D_SID, D_ISSUE)
+    await deliver(a, pr_attachment())
+    assert client.links == [(D_SID, PR_LINK)]
+    assert plan_requests == [(D_SID, D_ISSUE)]
+
+
+async def test_link_pr_without_delegation_session_is_noop(env, plan_requests):
+    from hermes_linear.models import LinkPR
+
+    a, client, gw, store, order = env
+    await a._execute(LinkPR("I-none", PR_URL), {})  # never raises
+    await a.wait_idle()
+    assert client.links == [] and plan_requests == []
+
+
+async def test_pr_attachment_link_failure_logged(env, plan_requests, caplog):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.mark_superpowers(D_SID, D_ISSUE)
+    client.fail_update = True
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, pr_attachment())
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "PR link" in r.getMessage()]
+    assert len(warns) == 1 and D_SID in warns[0] and "RuntimeError" in warns[0]
+    assert "secret detail" not in caplog.text
+    assert plan_requests == [(D_SID, D_ISSUE)]  # the rebuild doesn't depend on the link
+
+
+async def test_link_pr_failure_after_sid_names_session(env, monkeypatch, caplog):
+    """A failure once the session is known names the sid plus the error type."""
+    from hermes_linear.models import LinkPR
+
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+
+    def boom(sid, issue):
+        raise ValueError("secret detail")
+
+    monkeypatch.setattr(a.plans, "request", boom)
+    store.mark_superpowers(D_SID, D_ISSUE)
+    with caplog.at_level(logging.WARNING):
+        await a._execute(LinkPR(D_ISSUE, PR_URL), {})  # never raises
+        await a.wait_idle()
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "PR link" in r.getMessage()]
+    assert warns == [f"linear: PR link for session {D_SID} failed: ValueError"]
+    assert "secret detail" not in caplog.text
+
+
+async def test_link_pr_failure_before_sid_names_issue(env, plan_requests, monkeypatch,
+                                                      caplog):
+    """A failure before any sid is known names the issue id and says so."""
+    from hermes_linear.models import LinkPR
+
+    a, client, gw, store, order = env
+
+    def boom(issue):
+        raise KeyError("secret detail")
+
+    monkeypatch.setattr(store, "newest_delegation_session", boom)
+    with caplog.at_level(logging.WARNING):
+        await a._execute(LinkPR("I-x", PR_URL), {})  # never raises
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "PR link" in r.getMessage()]
+    assert warns == ["linear: PR link for issue I-x failed before its session was known "
+                     "(session lookup): KeyError"]
+    assert "secret detail" not in caplog.text
+    assert client.links == [] and plan_requests == []
+
+
+async def test_pr_attachment_link_bounded(env, plan_requests, monkeypatch, caplog):
+    from hermes_linear import presentation
+
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    monkeypatch.setattr(presentation, "PR_LINK_TIMEOUT_S", 0.05)
+    client.update_delay = 5.0
+    start = time.monotonic()
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, pr_attachment())
+    assert time.monotonic() - start < 2.0
+    assert "PR link" in caplog.text and "TimeoutError" in caplog.text
+
+
+# Live test (RET-321): Linear clears a session's plan when a human prompts it again, so a
+# superpowers session's checklist is rebuilt at the start of every turn.
+
+async def test_new_turn_rebuilds_superpowers_plan(env, plan_requests):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.mark_superpowers(D_SID, D_ISSUE)
+    plan_requests.clear()
+    await deliver(a, prompted(D_SID, D_ISSUE, "ok", "act-again"))
+    assert plan_requests == [(D_SID, D_ISSUE)]
+
+
+async def test_new_turn_skips_plan_for_unmarked_session(env, plan_requests):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    await deliver(a, prompted(D_SID, D_ISSUE, "ok", "act-again"))
+    assert plan_requests == []
+
+
+async def test_new_turn_plan_request_failure_never_fails_turn(env, monkeypatch, caplog):
+    a, client, gw, store, order = env
+    await deliver(a, DELEGATION)
+    store.mark_superpowers(D_SID, D_ISSUE)
+
+    def boom(sid, issue):
+        raise ValueError("secret detail")
+
+    monkeypatch.setattr(a.plans, "request", boom)
+    with caplog.at_level(logging.WARNING):
+        await deliver(a, prompted(D_SID, D_ISSUE, "ok", "act-again"))
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "plan rebuild" in r.getMessage()]
+    assert warns == [f"linear: plan rebuild for session {D_SID} failed: ValueError"]
+    assert "secret detail" not in caplog.text
+    assert a.turns.has_work(D_SID)  # the turn still started

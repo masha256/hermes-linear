@@ -14,10 +14,12 @@ from hermes_linear.models import (
     Fatal,
     Ignore,
     Interrupt,
+    LinkPR,
     Refuse,
     Reply,
     ResolveControl,
     SetMode,
+    SetTitle,
     StartTurn,
 )
 from hermes_linear.settings import (
@@ -240,6 +242,8 @@ def test_decision_models_frozen_with_fields():
         Refuse(agent_session_id="s1", text="no"),
         Reply(agent_session_id="s1", issue_id="i1", text="task"),
         SetMode(issue_id="i1", mode="delegated", generation=2),
+        SetTitle(agent_session_id="s1", text="RET-1 · Fix it"),
+        LinkPR(issue_id="i1", url="https://github.com/a/b/pull/1"),
         AwaitDelegation(issue_id="i1", deadline_s=5),
         Fatal(reason="boom"),
         Ignore(reason="dup"),

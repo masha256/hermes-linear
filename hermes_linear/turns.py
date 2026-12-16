@@ -59,6 +59,7 @@ class Turn:
     session_key: Optional[str] = None  # the base's session key (busy-guard lookups)
     safety: Optional[asyncio.TimerHandle] = None  # TURN_SAFETY_TIMEOUT_S watchdog
     stop_settle: Optional[asyncio.TimerHandle] = None  # STOP_SETTLE_S watchdog after /stop
+    loud_stop: bool = False  # R21: a non-quiet stop reached the gateway for this turn
 
     def disarm(self) -> None:
         for handle in (self.safety, self.stop_settle):
@@ -187,7 +188,16 @@ class TurnEngine:
 
     # ------------------------------------------------------------ queue
 
-    def enqueue(self, d: StartTurn, *, human: bool = False) -> None:
+    def ack_for(self, sid: str) -> Optional[asyncio.Task]:
+        """The ack task of the latest turn (in flight or queued) for agent session ``sid``."""
+        found = None
+        for turn in [*self.inflight.values(), *(t for q in self.queues.values() for t in q)]:
+            if turn.decision.agent_session_id == sid:
+                found = turn.ack
+        return found
+
+    def enqueue(self, d: StartTurn, *, human: bool = False) -> asyncio.Task:
+        """Queue ``d``; returns its spawned ack task (RET-308: the title write waits on it)."""
         key: Key = (d.chat_id, d.thread_id)
         text = QUEUED_ACK if self.busy(key) else d.ack
         # §8.1: the ack goes out before the hand-off. Spawned so a slow Linear never stalls
@@ -197,6 +207,7 @@ class TurnEngine:
         mid = make_message_id(d.agent_session_id, d.activity_id)
         self.queues.setdefault(key, deque()).append(Turn(d, mid, human, ack=ack))
         self._release_next(key)
+        return ack
 
     def _release_next(self, key: Key) -> None:
         """Start the next queued turn for ``key`` if none is in flight (synchronous)."""
@@ -406,8 +417,14 @@ class TurnEngine:
 
     # ------------------------------------------------------------ stop (Q6)
 
-    def interrupt(self, agent_session_id: str) -> None:
-        """Drop the session's queued turns; stop its in-flight turn. Never awaits Linear."""
+    def interrupt(self, agent_session_id: str, *, quiet: bool = False) -> None:
+        """Drop the session's queued turns; stop its in-flight turn. Never awaits Linear.
+
+        ``quiet`` (R21, un-delegation): nothing is posted here. The gateway-stop completion
+        is silenced by ``Outbound.quiet_stop``, which the adapter sets first; Linear's own
+        stop signal follows and gets the one "Stopped.". A non-quiet stop of a handed-off
+        turn marks it ``loud_stop`` so a later quiet stop leaves that answer in place.
+        """
         for key in list(self.queues):
             queue = self.queues[key]
             for t in queue:
@@ -423,6 +440,7 @@ class TurnEngine:
             if turn.decision.agent_session_id != agent_session_id:
                 continue
             if turn.handed_off:
+                turn.loud_stop = turn.loud_stop or not quiet
                 self._spawn(self._send_stop(key, turn))  # the gateway posts the stop notice
                 gateway_stop = True
             else:  # still preparing: cancel it here, nothing reached the gateway
@@ -431,9 +449,21 @@ class TurnEngine:
                 self._free(key, turn)
         # Design decision: a stop in thread B while thread A's turn runs in the shared ticket
         # session only drops B's queued turns. Otherwise Linear would hang in "stopping".
-        if not gateway_stop:
+        if not gateway_stop and not quiet:
             self._spawn(self._post_response(agent_session_id, renderer.response(STOPPED_TEXT),
                                             timeout_s=ACK_TIMEOUT_S))
+
+    def loud_stop_pending(self, agent_session_id: str) -> bool:
+        """R21: a non-quiet stop of the session's in-flight turn awaits the gateway."""
+        return any(t.loud_stop for t in self.inflight.values()
+                   if t.decision.agent_session_id == agent_session_id)
+
+    def has_work(self, agent_session_id: str) -> bool:
+        """The session has a turn in flight or queued (RET-308 §5.2)."""
+        return any(t.decision.agent_session_id == agent_session_id
+                   for t in self.inflight.values()) or any(
+            t.decision.agent_session_id == agent_session_id
+            for queue in self.queues.values() for t in queue)
 
     async def _send_stop(self, key: Key, turn: Turn) -> None:
         d = turn.decision

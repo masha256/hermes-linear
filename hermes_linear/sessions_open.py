@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable, Optional
 from . import questions, renderer, tool_approval
 from .constants import ACK_TIMEOUT_S
 from .models import AwaitDelegation, ResolveControl, StartTurn
+from .presentation import session_title
 from .router import ACK_TEXT, DEFAULT_AUTHOR, _session_key, message_id, ticket_chat_id, turn_header
 from .settings import Settings
 from .store import ControlRow, Store
@@ -36,6 +37,28 @@ _AUTO_START_STATES = frozenset({"backlog", "unstarted", "triage"})
 _APPROVAL_CHOICES = ("once", "session", "deny")
 #: How long a declined task sub-ticket delegation suppresses a second reply (RET-107).
 DECLINE_TTL_S = 600.0
+
+
+async def write_session_title(client: Any, sid: str, text: str,
+                              ack: Optional[asyncio.Future] = None) -> None:
+    """Set the session's Workbench title (RET-308 §2). Spawned, never awaited by a turn;
+    never raises: a failure logs one WARNING with the session id and error type only.
+
+    Waits for the turn's ``ack`` first (shielded, bounded by ``ACK_TIMEOUT_S``; a slow or
+    failed ack is ignored), then writes, itself bounded by ``ACK_TIMEOUT_S``. Not routed
+    through the ack writer: a failed title must not flip ``ack_degraded``."""
+    if ack is not None:
+        try:
+            await asyncio.wait_for(asyncio.shield(ack), ACK_TIMEOUT_S)
+        except asyncio.CancelledError:
+            if not ack.cancelled():
+                raise  # this task was cancelled (disconnect), not the ack
+        except Exception:  # noqa: BLE001 - includes TimeoutError: write the title anyway
+            pass
+    try:
+        await asyncio.wait_for(client.update_session(sid, summary=text), ACK_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 - a title must never fail anything
+        log.warning("linear: session title on %s failed: %s", sid, type(exc).__name__)
 
 
 # Hermes control-plane calls (public API, imported lazily; module-level so tests can stub).
@@ -138,7 +161,7 @@ class SessionOpener:
         client: Callable[[], Any],
         settings: Callable[[], Optional[Settings]],
         post_ack: Callable[..., Awaitable[Any]],
-        enqueue: Callable[..., Awaitable[None]],
+        enqueue: Callable[..., Awaitable[Any]],
         submit: Callable[[Callable[[], Awaitable[None]]], bool],
         wait_override: Callable[[], Optional[float]],
         spawn: Callable[[Any], Any] | None = None,
@@ -147,7 +170,7 @@ class SessionOpener:
         self._client = client
         self._settings = settings
         self._post_ack = post_ack
-        self._enqueue = enqueue  # (StartTurn, *, human) -> enqueue on the turn engine
+        self._enqueue = enqueue  # (StartTurn, *, human) -> enqueue; returns the ack task
         self._submit = submit  # run a coroutine factory on the event worker; False if stopped
         self._wait_override = wait_override
         self._spawn = spawn  # fire-and-forget label writes (never block the event worker)
@@ -186,7 +209,8 @@ class SessionOpener:
         if d.decline and self.recently_declined(d.issue_id):
             return  # the delegation's `created` already got the reply
         actor = event.get("actor") or {}
-        info = (actor.get("id"), actor.get("name"), d.decline)
+        title = (event.get("data") or {}).get("title")  # the Issue webhook's ticket title
+        info = (actor.get("id"), actor.get("name"), d.decline, title)
         override = self._wait_override()
         wait = override if override is not None else d.deadline_s
         self.delegation_timers[d.issue_id] = asyncio.get_running_loop().call_later(
@@ -200,7 +224,8 @@ class SessionOpener:
             self.delegation_timers.pop(issue_id, None)
 
     async def open_delegated_session(self, issue_id: str, actor_id: str | None,
-                                     actor_name: str | None, decline: str | None = None) -> None:
+                                     actor_name: str | None, decline: str | None = None,
+                                     title: str | None = None) -> None:
         if issue_id not in self.delegation_timers:
             return  # a `created` arrived meanwhile
         del self.delegation_timers[issue_id]
@@ -213,13 +238,14 @@ class SessionOpener:
         elif ticket is None or ticket.mode != "delegated" or not actor_id:
             return
 
-        async def reuse_or_create() -> str:
+        async def reuse_or_create() -> tuple[str, bool]:
             existing = await client.app_sessions_on_issue(issue_id)
-            return existing[0]["id"] if existing else await client.create_session_on_issue(
-                issue_id)
+            if existing:
+                return existing[0]["id"], False
+            return await client.create_session_on_issue(issue_id), True
 
         try:  # bounded: this runs on the event worker; both calls share one deadline
-            sid = await asyncio.wait_for(reuse_or_create(), ACK_TIMEOUT_S)
+            sid, created = await asyncio.wait_for(reuse_or_create(), ACK_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 - includes TimeoutError
             log.error("linear: opening a session on %s failed: %s", issue_id, type(exc).__name__)
             return
@@ -232,13 +258,18 @@ class SessionOpener:
             return
         ident = ticket.identifier or issue_id
         author = actor_name or DEFAULT_AUTHOR
-        await self._enqueue(StartTurn(
+        ack = await self._enqueue(StartTurn(
             agent_session_id=sid, activity_id=f"delegated-{uuid.uuid4().hex[:12]}",
             issue_id=issue_id, chat_id=ticket_chat_id(issue_id, max(ticket.generation, 1)),
             thread_id=None, user_id=actor_id, user_name=author,
             text=f"{turn_header(ident, None, author)}\n\nYou have been delegated {ident}.",
             first_turn=True, ack=ACK_TEXT,
         ), human=True)
+        # RET-308 §2: title only a session we just created (a reused one keeps its title);
+        # spawned and waits (bounded) for the turn's ack; the turn never waits for it.
+        text = session_title(ticket.identifier, title) if created and ticket.identifier else None
+        if text is not None and self._spawn is not None:
+            self._spawn(write_session_title(client, sid, text, ack))
 
     # ------------------------------------------------------------ controls (§8.4)
 
@@ -254,7 +285,8 @@ class SessionOpener:
             await self.answer_pending(d, row)
             return
         if d.kind == "clarify":
-            ok = _resolve_clarify(d.request_id, d.answer)
+            # Spec §6: a click on a shortened option resolves with the full choice.
+            ok = _resolve_clarify(d.request_id, renderer.full_choice(d.answer, row.choices))
             store.drop_control(d.request_id)
             if not ok:
                 await post(sid, renderer.thought(STALE_CLARIFY_TEXT))
@@ -294,7 +326,8 @@ class SessionOpener:
         sid = d.agent_session_id
         if row.kind == "clarify":
             self.drop_pending([row])
-            await self._start_answer_turn(d, f'Answer to "{row.question}": {d.answer}')
+            answer = renderer.full_choice(d.answer, row.choices)  # spec §6
+            await self._start_answer_turn(d, f'Answer to "{row.question}": {answer}')
             return
         allowed = [c for c in _APPROVAL_CHOICES if c in row.choices] or list(_APPROVAL_CHOICES)
         choice = renderer.parse_approval_answer(d.answer)

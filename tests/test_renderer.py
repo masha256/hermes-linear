@@ -45,6 +45,28 @@ def test_approval_answer_strict():
         assert r.parse_approval_answer(bad) is None, bad
 
 
+def test_select_values_short_set_unchanged():
+    assert r.select_values(["a", "b"]) == ["a", "b"]
+    assert r.select_values(["y" * 256]) == ["y" * 256]  # exactly at the limit: unchanged
+    assert r.OPTION_VALUE_MAX == 256
+
+
+def test_select_values_numbers_whole_set_when_one_is_long():
+    vals = r.select_values(["x" * 300, "short"])
+    assert vals[1] == "2. short"
+    assert vals[0].startswith("1. xxx") and len(vals[0]) == 256 and vals[0].endswith("…")
+
+
+def test_full_choice_maps_back_and_passes_free_text():
+    choices = ["x" * 300, "short"]
+    vals = r.select_values(choices)
+    assert r.full_choice(vals[0], choices) == choices[0]
+    assert r.full_choice(vals[1], choices) == "short"
+    assert r.full_choice("something typed", choices) == "something typed"
+    assert r.full_choice("a", ["a", "b"]) == "a"  # short set: values are the choices
+    assert r.full_choice("free", []) == "free"
+
+
 def test_plan_mapping():
     todos = [
         {"id": "1", "content": "a", "status": "pending"},
@@ -133,7 +155,7 @@ class FakeClient:
         return "act-1"
 
     async def update_session(self, sid, *, plan=None, external_urls=None,
-                             added_external_urls=None):
+                             added_external_urls=None, summary=None):
         self.updates.append((sid, plan, external_urls, added_external_urls))
         if self.exc:
             raise self.exc

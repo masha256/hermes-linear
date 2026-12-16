@@ -14,6 +14,7 @@ from hermes_linear.models import (
     ContextItem,
     Fatal,
     Ignore,
+    LinkPR,
     SetMode,
 )
 from hermes_linear.router import RouterContext, route
@@ -284,9 +285,58 @@ async def test_attachment_is_context(ctx, store):
         "data": {"id": "A1", "issueId": C_ISSUE, "title": "PR #12",
                  "url": "https://github.com/x/y/pull/12", "updatedAt": "t"},
     }
-    (item,) = _items(await route(ev, ctx))
+    out = await route(ev, ctx)  # a PR URL: a LinkPR follows (RET-308 §3.2, tested below)
+    (item,) = _items(out[:1])
     assert (item.kind, item.field, item.new) == (
         "attachment", "link", "PR #12 https://github.com/x/y/pull/12")
+
+
+# PR attachment webhooks (RET-308 spec §3.2)
+
+PR_URL = "https://github.com/x/y/pull/12"
+
+
+def _pr_event(action="create", url=PR_URL, actor=None):
+    return {
+        "type": "Attachment", "action": action, "createdAt": "2026-11-21T21:00:00Z",
+        "actor": actor if actor is not None else copy.deepcopy(LABELS["actor"]),
+        "data": {"id": "A1", "issueId": C_ISSUE, "title": "PR #12", "url": url,
+                 "updatedAt": "t"},
+    }
+
+
+async def test_pr_attachment_create_links_pr(ctx, store):
+    _delegate(store, C_ISSUE)
+    out = await route(_pr_event(), ctx)
+    assert len(out) == 2 and isinstance(out[0], AddContext)
+    assert out[1] == LinkPR(C_ISSUE, PR_URL)
+
+
+@pytest.mark.parametrize("action,url", [
+    ("update", PR_URL),
+    ("create", "https://github.com/x/y/issues/12"),
+    ("create", "https://example.test/pull/12"),
+    ("create", None),
+])
+async def test_attachment_without_link_pr(ctx, store, action, url):
+    _delegate(store, C_ISSUE)
+    out = await route(_pr_event(action, url), ctx)
+    assert len(out) == 1 and isinstance(out[0], AddContext)
+
+
+async def test_pr_attachment_denied_actor_gets_nothing(store):
+    _delegate(store, C_ISSUE)
+    denied = RouterContext(store=store, app_user_id=APP, allowed=_no, app_user_handle=HANDLE)
+    out = await route(_pr_event(), denied)
+    assert len(out) == 1 and isinstance(out[0], Ignore)
+
+
+async def test_pr_attachment_not_delegated_or_echo_ignored(ctx, store):
+    out = await route(_pr_event(), ctx)  # not delegated
+    assert len(out) == 1 and isinstance(out[0], Ignore)
+    _delegate(store, C_ISSUE)
+    out = await route(_pr_event(actor={"id": APP, "name": "Hermes"}), ctx)
+    assert len(out) == 1 and isinstance(out[0], Ignore)  # the app's own attach: an echo
 
 
 # ---------------------------------------------------------------- Project
