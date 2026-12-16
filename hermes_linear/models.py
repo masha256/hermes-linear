@@ -73,10 +73,13 @@ class Interrupt:
 
     ``only_if_busy``: un-delegation; skipped when the session has nothing in flight or
     queued (the adapter checks the engine, the router can't).
+    ``quiet`` (R21): un-delegation; the turn stops but nothing is posted. Linear's own stop
+    signal follows (~0.9 s, live test 2026-12-16) and that one gets the "Stopped.".
     """
 
     agent_session_id: str
     only_if_busy: bool = False
+    quiet: bool = False
 
 
 @dataclass(frozen=True)

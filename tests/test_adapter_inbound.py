@@ -499,10 +499,10 @@ async def test_undelegation_of_idle_session_posts_nothing(env):
     assert len(client.activities) == n_acts  # no "Stopped."
 
 
-async def test_undelegation_of_busy_session_answers_one_stopped(env):
-    """Live test (2026-12-16): removing the delegate dismisses the ticket's sessions and
-    Linear holds a running one in ``stopping`` until the agent posts, so un-delegation
-    stops it like Stop, with exactly one "Stopped." (RET-308 §5.2, ruling R20)."""
+async def test_undelegation_of_busy_session_stops_quietly(env):
+    """Live test (2026-12-16): Linear's own stop signal arrives ~0.9 s after the delegate is
+    removed and only an activity posted after it ends ``stopping``. So un-delegation stops
+    the run and posts nothing; the stop signal gets the "Stopped." (RET-308 §5.2, R21)."""
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
     n = len(client.activities)
@@ -512,8 +512,7 @@ async def test_undelegation_of_busy_session_answers_one_stopped(env):
                  metadata={"notify": True})
     await complete(a, gw.events[0], ProcessingOutcome.CANCELLED)
     await a.wait_idle()
-    assert [(s, c) for s, c, *_ in client.activities[n:]] == [
-        (D_SID, {"type": "response", "body": "Stopped."})]
+    assert client.activities[n:] == []
     assert not a.turns.has_work(D_SID)
 
 
@@ -537,23 +536,26 @@ async def test_dismissal_of_idle_session_answers_once(env):
     assert [c.get("body") for s, c, *_ in client.activities[n_acts:]] == ["Stopped."]
 
 
-async def test_new_turn_clears_the_stopped_mark(env):
-    """R20 double-stop guard: a stop that was answered silences a repeat stop only until the
-    session gets a new turn; after that a stop on the idle session is answered again."""
+async def test_new_turn_clears_quiet_stop(env):
+    """R21: a quiet un-delegation stop that no stop signal followed leaves the session in
+    ``outbound.quiet_stop``; a new turn clears it, so a later Stop of that turn is answered."""
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
-    await complete(a, gw.events[0])
-    n = len(client.activities)
-    await deliver(a, prompted(D_SID, D_ISSUE, "", "act-stop-1", signal="stop"))
-    await deliver(a, prompted(D_SID, D_ISSUE, "", "act-stop-2", signal="stop"))
-    await a.wait_idle()
-    assert [c.get("body") for s, c, *_ in client.activities[n:]] == ["Stopped."]
-    await deliver(a, prompted(D_SID, D_ISSUE, "again", "act-2"))
-    await a.send(f"{D_ISSUE}:1", "answer", reply_to=gw.events[-1].message_id,
+    await deliver(a, undelegated_event())
+    await a.send(f"{D_ISSUE}:1", "⚡ Stopped.", reply_to=gw.events[-1].message_id,
                  metadata={"notify": True})
-    await complete(a, gw.events[-1])
+    await complete(a, gw.events[0], ProcessingOutcome.CANCELLED)
+    await a.wait_idle()
+    assert D_SID in a.outbound.quiet_stop  # no stop signal came
+    await deliver(a, prompted(D_SID, D_ISSUE, "again", "act-2"))
+    assert D_SID not in a.outbound.quiet_stop
+    turn = gw.events[-1]
+    assert turn.text.endswith("again")
     n = len(client.activities)
     await deliver(a, prompted(D_SID, D_ISSUE, "", "act-stop-3", signal="stop"))
+    await a.send(f"{D_ISSUE}:1", "⚡ Stopped.", reply_to=gw.events[-1].message_id,
+                 metadata={"notify": True})
+    await complete(a, turn, ProcessingOutcome.CANCELLED)
     await a.wait_idle()
     assert [c.get("body") for s, c, *_ in client.activities[n:]] == ["Stopped."]
 

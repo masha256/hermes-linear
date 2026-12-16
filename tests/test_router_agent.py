@@ -318,10 +318,11 @@ async def test_stop_signal_takes_the_stop_path_even_when_dismissed(ctx, store, c
 
 
 def test_interrupt_has_no_dismissed_field():
-    """R20 removed the silent-dismissal flag; only ``only_if_busy`` stays."""
+    """R20 removed the silent-dismissal flag; R21 added ``quiet`` (un-delegation only)."""
     import dataclasses
-    assert [f.name for f in dataclasses.fields(Interrupt)] == ["agent_session_id",
-                                                               "only_if_busy"]
+    assert [f.name for f in dataclasses.fields(Interrupt)] == [
+        "agent_session_id", "only_if_busy", "quiet"]
+    assert Interrupt("s").quiet is False
 
 
 async def test_dismissed_at_null_is_not_a_dismissal(ctx):
@@ -431,8 +432,9 @@ async def test_undelegate_interrupts_and_untouches(ctx, store):
     assert sorted(d.agent_session_id for d in out[:-1]) == ["s1", "s2"]
     assert all(isinstance(d, Interrupt) for d in out[:-1])
     # RET-308 §5.2: only busy sessions are stopped; the adapter checks the engine. They stop
-    # like Stop, with one "Stopped." (R20 withdrew R19's silent stop).
-    assert all(d == Interrupt(d.agent_session_id, only_if_busy=True) for d in out[:-1])
+    # QUIETLY: Linear's own stop signal follows and gets the one "Stopped." (R21).
+    assert all(d == Interrupt(d.agent_session_id, only_if_busy=True, quiet=True)
+               for d in out[:-1])
 
 
 async def test_undelegate_to_other_user(ctx, store):
@@ -543,7 +545,7 @@ async def test_denied_undelegate_still_interrupts(store):
     store.set_mode(ISSUE, "delegated", 1)
     store.record_session("s1", ISSUE, "c1", "delegation")
     out = await route(_delegate_event(APP, None), ctx)
-    assert out == [Interrupt("s1", only_if_busy=True),
+    assert out == [Interrupt("s1", only_if_busy=True, quiet=True),
                    SetMode(issue_id=ISSUE, mode="untouched", generation=1)]
 
 

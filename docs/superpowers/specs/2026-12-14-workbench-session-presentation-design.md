@@ -54,7 +54,8 @@ wording is kept in parentheses there):
 | R17 | §5.1 | A `created`/`prompted` event on a session whose `dismissedAt` is set still interrupts (no turn), and logs one WARNING with the sid and action, no content. Amended by R20: a `prompted` stop signal is exempt (it takes the Stop path), and the interrupt is a plain stop. |
 | R19 | §5.2 | **Withdrawn by R20** (its silent stop left live sessions stuck in `stopping`). Was: un-delegation is Linear's dismissal (live test: delegate removal sets `dismissedAt`, sends only the issue update). A busy session stops as dismissed, with no "Stopped." reply. The §5.1 dismissal-event path stays as a fallback. |
 | R18 | §1.2 | Linear clears a session's plan when a human prompts it (live test, RET-321), so every turn on a superpowers session requests a rebuild. A failed request logs one WARNING and never fails the turn. |
-| R20 | §5.1, §5.2, §5.3 | Live test 2026-12-16 (§9): a dismissed busy session stops exactly like a Stop press, with one "Stopped." and nothing after it, because Linear holds it in `stopping` until the agent posts. The silent-dismissal machinery is removed (`Interrupt.dismissed`, `Outbound.dismissed`/`drop_dismissed`, `turns.interrupt(dismissed=)`). A `prompted` stop signal takes the Stop path even with `dismissedAt` set. Un-delegation still stops only busy sessions. A session stopped once is not answered again until its next turn (double stop). |
+| R20 | §5.1, §5.2, §5.3 | Live test 2026-12-16 (§9): a dismissed busy session stops exactly like a Stop press, with one "Stopped." and nothing after it, because Linear holds it in `stopping` until the agent posts. The silent-dismissal machinery is removed (`Interrupt.dismissed`, `Outbound.dismissed`/`drop_dismissed`, `turns.interrupt(dismissed=)`). A `prompted` stop signal takes the Stop path even with `dismissedAt` set. Un-delegation still stops only busy sessions. ~~A session stopped once is not answered again until its next turn (double stop).~~ Replaced by R21. |
+| R21 | §5.1, §5.2, §5.3, §9 | Linear's stop signal gets the reply (amended after the live test of 2026-12-16; replaces R20's double-stop mark). Un-delegation's interrupt is quiet (`Interrupt.quiet`): it stops a busy turn and posts nothing, because a "Stopped." posted before Linear's stop signal does not end `stopping`. The stop signal clears the quiet state and is answered as a normal Stop: busy → the gateway's stop completion answers once; idle → the idle path answers once. A new turn clears the quiet state. |
 
 ## Facts measured before the design (2026-12-14, on this session `2b23d741…`)
 
@@ -271,14 +272,31 @@ a denied actor gets neither the link nor the context.
   gateway's stop. A `dismissed` set on `Outbound`, keyed by agent session, suppresses
   both. While a session is in that set, no activities are posted to it (ruling R15); a
   new turn clears the flag (ruling R13)"). The silent machinery is removed.
-- Double stop (ruling R20): `TurnEngine.interrupt` marks the session `stopped`; while it
-  is marked and has nothing in flight or queued, another stop posts nothing. A second stop
-  while the turn is still stopping sends another `/stop`, and the turn is still answered
-  once (`_retire_stops`). `TurnEngine.enqueue` clears the mark, so a Stop on an idle
-  session that was not just stopped still gets its "Stopped." (§5.3 path 4).
+- Quiet un-delegation stop (ruling R21; replaces R20's double-stop mark, which was:
+  "`TurnEngine.interrupt` marks the session `stopped`; while it is marked and has nothing
+  in flight or queued, another stop posts nothing; `TurnEngine.enqueue` clears the mark").
+  The mark skipped Linear's stop signal when un-delegation had already answered, and
+  Linear leaves `stopping` only on an activity posted AFTER its stop signal (§9), so the
+  session stayed stuck. Now:
+  - `Interrupt.quiet` (set only by §5.2): the adapter adds the sid to the bounded
+    `Outbound.quiet_stop` BEFORE `turns.interrupt(sid, quiet=True)`, unless a non-quiet
+    stop of the in-flight turn is already pending (`TurnEngine.loud_stop_pending`; that
+    stop keeps its answer). `turns.interrupt` posts nothing on its idle/preparing path,
+    and `Outbound._answer_stopped` for a sid in `quiet_stop` marks the turn responded and
+    posts nothing, so `turn_finished` posts no fallback or error.
+  - Every non-quiet `Interrupt` (Linear's stop signal included) first removes the sid from
+    `quiet_stop`, then stops as before: busy (in flight or handed off, not completed) →
+    the gateway's stop completion answers once (`_retire_stops`); idle → the idle path
+    posts one "Stopped.". So a stop signal that arrives while the quiet stop's completion
+    is still pending posts nothing itself; that completion answers once.
+  - A new turn on the sid (`_enqueue_turn`) clears `quiet_stop`.
+  - Two stop signals in a row: while the turn is still stopping, one "Stopped." in total;
+    after it was answered, the second finds the session idle and gets its own "Stopped."
+    (at most one per signal).
 - A dismissal that removes the delegate also arrives as the delegate-removed Issue
-  update (§5.2), about 0.5 s before the stop signal. Both paths run; the session is
-  answered once.
+  update (§5.2), about 0.9 s before the stop signal. The update stops the run quietly;
+  the stop signal gets the one "Stopped." (R21; was: "Both paths run; the session is
+  answered once", R20).
 
 ### 5.2 Un-delegation
 
@@ -286,18 +304,20 @@ a denied actor gets neither the link nor the context.
 sessions that have a turn in flight or queued (`TurnEngine.has_work(sid)`). Old, finished
 sessions get nothing. Today every one of them gets "Stopped.". The decision list is still
 built in the router; the adapter checks the engine when it handles the decision, because
-the router doesn't see the engine. Concretely: `Interrupt(sid, only_if_busy=True)` (ruling
-R20; was: `Interrupt(sid, only_if_busy=True, dismissed=True)`), and the adapter skips it
+the router doesn't see the engine. Concretely: `Interrupt(sid, only_if_busy=True,
+quiet=True)` (ruling R21; was: `Interrupt(sid, only_if_busy=True)`, R20, and before it
+`Interrupt(sid, only_if_busy=True, dismissed=True)`), and the adapter skips it
 when `not turns.has_work(sid)`.
 
 Removing the delegate is how Linear dismisses sessions: `dismissedAt` is set on the
 ticket's sessions within a second of the delegate removal (live test RET-321). The live
 test of 2026-12-16 (§9) showed that Linear also sends a `prompted` stop signal for a
-running session and keeps it in `stopping` until the agent posts. So a busy session stops
-like Stop, with one "Stopped." (ruling R20; was: "So a busy session stops as dismissed: no
-\"Stopped.\", nothing posted until a new turn", ruling R19, which itself replaced "a busy
-session stops with \"Stopped.\""). Linear's stop signal arrives about 0.5 s after the
-Issue update; the double-stop rule in §5.1 answers the session once.
+running session and keeps it in `stopping` until the agent posts an activity AFTER that
+signal. So a busy session stops quietly here, and Linear's stop signal gets the one
+"Stopped." through the Stop path (§5.1, ruling R21; was: "a busy session stops like
+Stop, with one \"Stopped.\"; the double-stop rule in §5.1 answers the session once", R20,
+which posted before the signal and left the session stuck; before that "stops as
+dismissed: no \"Stopped.\"", R19). Idle sessions get nothing.
 
 ### 5.3 Stop paths (tests only, unless a test finds a bug)
 
@@ -316,8 +336,13 @@ response on the stopped session and no later activity:
    no second "Stopped." (`stop_skipped`).
 8. A dismissal (§5.1: a stop signal with `dismissedAt` set) → exactly one "Stopped.", in
    every state (ruling R20; was: no response at all).
-9. A double stop on a busy session (un-delegation then the stop signal, the reverse, or
-   Stop twice; the second before or after the answer) → exactly one "Stopped." (R20).
+9. Delegate removal and Linear's stop signal on a busy session (R21): the un-delegation
+   stops quietly; the stop signal gets exactly one "Stopped.", posted after the signal,
+   whether it arrives after the gateway's stop completed or before; the reverse order
+   (stop signal, then un-delegation) also gets exactly one. Un-delegation with no stop
+   signal → nothing, no fallback or error. Two stop signals → at most one "Stopped." per
+   signal (one in total while the turn is still stopping). (Was, R20: "→ exactly one
+   \"Stopped.\"" via the double-stop mark.)
 
 ## 6. Select options over 256 characters
 
@@ -395,6 +420,15 @@ response on the stopped session and no later activity:
   "Stopped." moves it to `complete`. Delegate removal also sends the Issue update webhook
   (delegate removed), which reaches `_delegate_change` about 0.5 s before the stop
   prompt. The silent stop (R13, R15, R19) left both live sessions stuck in `stopping`.
+- Event order on delegate removal (live test 2026-12-16, Linear production; ruling R21):
+  t=0 the Issue update (delegate removed); about t+0.5 s the plugin's un-delegation
+  `Interrupt` reaches the gateway `/stop`, and under R20 its "Stopped." was posted around
+  then; about t+0.9 s Linear's own `AgentSessionEvent` `prompted` with `signal: "stop"`
+  (body "stop", `dismissedAt` set) arrives, and Linear puts the session into `stopping`.
+  Linear leaves `stopping` only when the agent posts an activity AFTER that stop signal;
+  a "Stopped." posted before it does not count. R20's double-stop mark then skipped the
+  signal (idle and marked), so the session stayed stuck. Hence R21: un-delegation stops
+  quietly and the stop signal gets the reply.
 
 ## Out of scope
 

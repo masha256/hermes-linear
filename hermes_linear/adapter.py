@@ -539,7 +539,15 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 return  # RET-308 §5.2: an idle session gets no "Stopped."
             # Drop pending questions first: the stop's own response must not re-post them.
             self.opener.drop_pending(self._session_controls(sid))
-            self.turns.interrupt(sid)
+            if not d.quiet:
+                # R21: Linear's stop signal (or any other stop) gets the reply: a quiet
+                # un-delegation stop still pending is answered after all.
+                self.outbound.quiet_stop.pop(sid, None)
+            elif not self.turns.loud_stop_pending(sid):
+                # Before interrupting, so the gateway-stop completion sees it. A stop signal
+                # already pending (it came first) keeps its answer.
+                self.outbound.quiet_stop.add(sid)
+            self.turns.interrupt(sid, quiet=d.quiet)
         elif isinstance(d, Refuse):
             await self._post_ack(d.agent_session_id, renderer.error(d.text))
         elif isinstance(d, Reply):
@@ -592,6 +600,7 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _enqueue_turn(self, d: StartTurn, *, human: bool = False) -> asyncio.Task:
         self.opener.cancel_delegation_timer(d.issue_id)
+        self.outbound.quiet_stop.pop(d.agent_session_id, None)  # R21: a new turn is answered
         task = self.turns.enqueue(d, human=human)
         self._restore_plan(d.agent_session_id, d.issue_id)
         return task

@@ -73,7 +73,7 @@ A write outside the ticket asks first, with **Allow once** / **Deny**:
 | Attach a GitHub PR to a delegated ticket, or have the agent attach one | The session shows a "Pull request" link to it, and a build session's checklist marks the Pull request entry done. |
 | Watch a turn in progress | What the agent says between tool calls appears as replies, and the session stays active until the final answer. |
 | Press **Stop** | The running turn stops, and the agent says what it finished. |
-| Remove the agent as delegate (Linear's dismissal) | Archiving a session or removing the delegate stops a running turn with one "Stopped.". Idle sessions get nothing. |
+| Remove the agent as delegate (Linear's dismissal) | Archiving a session or removing the delegate stops a running turn, and Linear's stop gets one "Stopped.". Idle sessions get nothing. |
 | Answer an approval or question pick-list | The agent carries on. Free text never counts as approving a risky action. |
 | Get a question whose options are too long for a pick-list | Once any option is over Linear's 256-character limit, all options are numbered and shortened, and the full choices are listed in the question. Picking one gives the agent the full choice. |
 | The agent wants to write outside its ticket tree | It asks with an **Allow once / Deny** pick-list first. See [Write scope](#write-scope). |

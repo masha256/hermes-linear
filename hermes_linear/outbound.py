@@ -223,6 +223,9 @@ class Outbound:
         self.url_set = _Bounded()  # agent sessions whose link was set
         self.retired_stops = _Bounded()  # synthesized stop ids already handled
         self.stop_skipped = _Bounded()  # stopped turn mids whose Stopped. a response replaced
+        # R21: agent sessions stopped quietly by un-delegation; their stop completion posts
+        # nothing until Linear's stop signal (or a new turn) removes them.
+        self.quiet_stop = _Bounded()
         self.writes = _SessionWrites(lambda coro: self.a._spawn(coro))
         self.elicited: dict[str, dict[str, str]] = {}  # agent session -> {request id: turn mid}
 
@@ -429,6 +432,10 @@ class Outbound:
         return stop_ids
 
     def _answer_stopped(self, mid: str, sid: str) -> None:
+        if sid in self.quiet_stop:  # R21: answered (no fallback, no error), nothing posted
+            self.responded.add(mid)
+            log.debug("linear: quiet stop of session %s: no reply", sid)
+            return
         if mid in self.responded:
             self.stop_skipped.add(mid)  # answered, unless that response write fails
             return

@@ -551,11 +551,12 @@ async def _delegate_change(
         gen = _delegation_generation(ticket, state_type or ticket.state_type)
         return [SetMode(issue_id, "delegated", gen), AwaitDelegation(issue_id, DELEGATION_WAIT_S)]
     if old == me and new != me:  # §6.4 un-delegated
-        # RET-308 §5.2: only sessions with a turn in flight or queued are stopped, like Stop
-        # (one "Stopped."; R20). Linear also dismisses them and sends a stop signal ~0.5 s
-        # later (live test 2026-12-16); the turn engine answers that second stop no more.
+        # RET-308 §5.2: only sessions with a turn in flight or queued are stopped, and QUIETLY
+        # (R21). Linear dismisses them and sends its own stop signal ~0.9 s later (live test
+        # 2026-12-16); only an activity posted after that signal ends `stopping`, so the
+        # signal's Stop path gets the one "Stopped.".
         interrupts: list[Decision] = [
-            Interrupt(s.agent_session_id, only_if_busy=True)
+            Interrupt(s.agent_session_id, only_if_busy=True, quiet=True)
             for s in ctx.store.sessions_for_issue(issue_id)
         ]
         return interrupts + [SetMode(issue_id, "untouched", ticket.generation)]
