@@ -47,7 +47,9 @@ EXPECTED_HINT = (
     "hermes\" (any case, optionally followed by \".\" or \":\") or has that phrase alone on a "
     "line, or when the repo has `.hermes-linear.yaml`. The older \"Manage with hermes-linear\" "
     "counts the same way. A ticket that only mentions Hermes inside a sentence (\"can we build "
-    "with Hermes instead?\") is not the trigger."
+    "with Hermes instead?\") is not the trigger. In a Linear chat with no ticket (turn header "
+    "`[Linear chat …]`) every Linear write asks a human first, and the sync, task-state and "
+    "session-link tools don't apply."
 )
 #: RET-171: the trigger is matched by the model reading the hint, not by code, so the hint
 #: pins it narrowly (start of description or a line of its own) and keeps the old phrase.
@@ -58,6 +60,9 @@ TRIGGER_SENTENCES = (
     "The older \"Manage with hermes-linear\" counts the same way.",
     "A ticket that only mentions Hermes inside a sentence (\"can we build with Hermes "
     "instead?\") is not the trigger.",
+    # RET-309: a Linear chat has no ticket, so no tree to write to freely.
+    "In a Linear chat with no ticket (turn header `[Linear chat …]`) every Linear write asks a "
+    "human first, and the sync, task-state and session-link tools don't apply.",
 )
 SKILL_DESCRIPTION = 'Use when ticket says "build with hermes". Superpowers flow.'
 SKILL_MD = REPO_ROOT / "hermes_linear" / "skills" / "manage-superpowers" / "SKILL.md"

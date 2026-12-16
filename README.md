@@ -68,6 +68,7 @@ A write outside the ticket asks first, with **Allow once** / **Deny**:
 | Edit the ticket or its project | Same as a plain comment: recorded, then summarized on the next turn. |
 | @mention the agent in another thread on a delegated ticket | The agent answers there, in the same ticket session. |
 | @mention the agent on a ticket that isn't delegated | A one-off session for that thread only. |
+| Chat with the agent from Workbench, with no ticket | The chat gets its own session. Each turn lists the issues and projects newly attached to the chat, and every Linear write asks first. |
 | Open a delegated session in Workbench or the agent panel | Its title is `<ID> · <ticket title>`, set once when the session starts, so your own rename sticks. @mention sessions keep Linear's title. |
 | Follow a *build with hermes* session | Its checklist shows Design, Spec, Plan, each `T<n>` task and Pull request, built from the ticket, and refreshes when the agent syncs, moves a task or attaches a PR, and at the start of each turn. Other sessions, even ones where the agent attaches a PR, show the agent's todo list. |
 | Attach a GitHub PR to a delegated ticket, or have the agent attach one | The session shows a "Pull request" link to it, and a build session's checklist marks the Pull request entry done. |
@@ -112,6 +113,7 @@ Inside a [Linear session](https://linear.app/developers/agent-interaction) the a
 - Anything else asks first: a comment, edit, relation or attachment on another issue, a create in another team or project, a document outside the tree, and every `linear_project` write (the ticket's own project included). You get an **Allow once / Deny** pick-list in the thread, and nothing is written until you allow it. `out_of_scope_writes` (`approve`, `deny` or `allow`) changes this.
 - *Allow once* covers that one call. If nobody answers before Hermes's `approvals.timeout`, the question stays open in the thread, and answering it later runs the call.
 - `linear_sync_spec`, `linear_sync_plan` and `linear_task_state` only work on the session ticket's tree.
+- A chat with no ticket has no tree, so every write in it asks under `out_of_scope_writes`.
 - Reads work on anything, from any session, without asking.
 - Nothing is ever deleted.
 
