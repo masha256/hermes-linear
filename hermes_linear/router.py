@@ -548,9 +548,11 @@ async def _delegate_change(
         gen = _delegation_generation(ticket, state_type or ticket.state_type)
         return [SetMode(issue_id, "delegated", gen), AwaitDelegation(issue_id, DELEGATION_WAIT_S)]
     if old == me and new != me:  # §6.4 un-delegated
-        # RET-308 §5.2: only sessions with a turn in flight or queued are stopped.
+        # RET-308 §5.2: only sessions with a turn in flight or queued are stopped. Removing
+        # the delegate makes Linear dismiss the ticket's sessions (dismissedAt set, no
+        # session event: live test RET-321), so they stop as dismissed: no reply (R19).
         interrupts: list[Decision] = [
-            Interrupt(s.agent_session_id, only_if_busy=True)
+            Interrupt(s.agent_session_id, only_if_busy=True, dismissed=True)
             for s in ctx.store.sessions_for_issue(issue_id)
         ]
         return interrupts + [SetMode(issue_id, "untouched", ticket.generation)]

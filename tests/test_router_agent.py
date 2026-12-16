@@ -407,8 +407,9 @@ async def test_undelegate_interrupts_and_untouches(ctx, store):
     assert out[-1] == SetMode(issue_id=ISSUE, mode="untouched", generation=2)
     assert sorted(d.agent_session_id for d in out[:-1]) == ["s1", "s2"]
     assert all(isinstance(d, Interrupt) for d in out[:-1])
-    # RET-308 §5.2: only busy sessions are stopped; the adapter checks the engine.
-    assert all(d.only_if_busy and not d.dismissed for d in out[:-1])
+    # RET-308 §5.2: only busy sessions are stopped; the adapter checks the engine. Linear
+    # dismisses the sessions when the delegate is removed, so they stop silently (R19).
+    assert all(d.only_if_busy and d.dismissed for d in out[:-1])
 
 
 async def test_undelegate_to_other_user(ctx, store):
@@ -519,7 +520,7 @@ async def test_denied_undelegate_still_interrupts(store):
     store.set_mode(ISSUE, "delegated", 1)
     store.record_session("s1", ISSUE, "c1", "delegation")
     out = await route(_delegate_event(APP, None), ctx)
-    assert out == [Interrupt("s1", only_if_busy=True),
+    assert out == [Interrupt("s1", only_if_busy=True, dismissed=True),
                    SetMode(issue_id=ISSUE, mode="untouched", generation=1)]
 
 

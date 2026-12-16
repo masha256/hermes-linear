@@ -499,14 +499,21 @@ async def test_undelegation_of_idle_session_posts_nothing(env):
     assert len(client.activities) == n_acts  # no "Stopped."
 
 
-async def test_undelegation_of_busy_session_stops_it(env):
+async def test_undelegation_of_busy_session_stops_it_silently(env):
+    """Live test (RET-321): removing the delegate makes Linear set dismissedAt on the
+    ticket's sessions and sends only the issue update, so un-delegation is the dismissal:
+    the run stops and nothing, not even "Stopped.", is posted (RET-308 §5.2, ruling R19)."""
     a, client, gw, store, order = env
     await deliver(a, DELEGATION)
+    n = len(client.activities)
     await deliver(a, undelegated_event())
     assert gw.events[-1].text == "/stop"
+    await a.send(f"{D_ISSUE}:1", "⚡ Stopped.", reply_to=gw.events[-1].message_id,
+                 metadata={"notify": True})
     await complete(a, gw.events[0], ProcessingOutcome.CANCELLED)
-    assert [(s, c["body"]) for s, c, *_ in client.activities if c["type"] == "response"] == [
-        (D_SID, "Stopped.")]
+    await a.wait_idle()
+    assert client.activities[n:] == []
+    assert not a.turns.has_work(D_SID)
 
 
 async def test_dismissal_of_unknown_session_is_quiet(env):

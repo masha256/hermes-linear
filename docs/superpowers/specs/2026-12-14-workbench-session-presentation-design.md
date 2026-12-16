@@ -52,6 +52,7 @@ wording is kept in parentheses there):
 | R15 | §5.1 | No activities (replies, thoughts, actions, errors, questions) are posted to a dismissed session until a new turn; title, checklist and link updates still go out. |
 | R16 | §1.1, §1.2, §3.1 | A PR attach never marks a session; it rebuilds only sessions already marked (amends R6 for the attach). |
 | R17 | §5.1 | A `created`/`prompted` event on a session whose `dismissedAt` is set still interrupts (no turn), and logs one WARNING with the sid and action, no content. |
+| R19 | §5.2 | Un-delegation is Linear's dismissal (live test: delegate removal sets `dismissedAt`, sends only the issue update). A busy session stops as dismissed, with no "Stopped." reply. The §5.1 dismissal-event path stays as a fallback. |
 | R18 | §1.2 | Linear clears a session's plan when a human prompts it (live test, RET-321), so every turn on a superpowers session requests a rebuild. A failed request logs one WARNING and never fails the turn. |
 
 ## Facts measured before the design (2026-12-14, on this session `2b23d741…`)
@@ -276,8 +277,14 @@ a denied actor gets neither the link nor the context.
 sessions that have a turn in flight or queued (`TurnEngine.has_work(sid)`). Old, finished
 sessions get nothing. Today every one of them gets "Stopped.". The decision list is still
 built in the router; the adapter checks the engine when it handles the decision, because
-the router doesn't see the engine. Concretely: `Interrupt(sid, only_if_busy=True)`, and
-the adapter skips it when `not turns.has_work(sid)`.
+the router doesn't see the engine. Concretely: `Interrupt(sid, only_if_busy=True,
+dismissed=True)`, and the adapter skips it when `not turns.has_work(sid)`.
+
+Removing the delegate is how Linear dismisses sessions: the live test (RET-321) showed
+`dismissedAt` set on the ticket's sessions within a second of the delegate removal, and
+the only webhook was that issue update. No agent session event arrives, and the UI has no
+separate Dismiss action. So a busy session stops as dismissed: no "Stopped.", nothing
+posted until a new turn (ruling R19; was: a busy session stops with "Stopped.").
 
 ### 5.3 Stop paths (tests only, unless a test finds a bug)
 
