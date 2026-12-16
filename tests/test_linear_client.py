@@ -631,11 +631,25 @@ async def test_client_comment_get(fake, client):
             {"data": {"comment": {"id": "c1", "resolvedAt": "2026-11-24T15:25:05.210Z",
                                   "issue": {"id": "uuid-1"}, "parent": None}}})
     assert await client.comment_get("c2") == {"id": "c2", "issue_id": "uuid-1",
-                                              "parent_id": "c1", "resolved_at": None}
+                                              "parent_id": "c1", "resolved_at": None,
+                                              "document_content_id": None}
     assert await client.comment_get("c1") == {"id": "c1", "issue_id": "uuid-1",
                                               "parent_id": None,
-                                              "resolved_at": "2026-11-24T15:25:05.210Z"}
+                                              "resolved_at": "2026-11-24T15:25:05.210Z",
+                                              "document_content_id": None}
     assert fake.gql_calls("CommentGet")[0].variables == {"id": "c2"}
+
+
+async def test_client_comment_get_document_content(fake, client):
+    """A document comment (RET-310 §5): no issue, its document content id."""
+    fake.on("CommentGet", {"data": {"comment": {
+        "id": "123f37b1", "resolvedAt": None, "issue": None, "parent": {"id": "af26788f"},
+        "documentContent": {"id": "e99e5230"}}}})
+    assert await client.comment_get("123f37b1") == {
+        "id": "123f37b1", "issue_id": None, "parent_id": "af26788f", "resolved_at": None,
+        "document_content_id": "e99e5230"}
+    assert "documentContent { id }" in " ".join(
+        fake.gql_calls("CommentGet")[0].json["query"].split())
 
 
 # Real Linear's answer for an unknown comment id, UUID or not (live probe RET-142).
@@ -1127,15 +1141,22 @@ def _q(call) -> str:
     return " ".join(call.json["query"].split())
 
 
+PAGES_NONE = {"data": {"documents": {"nodes": []}}}
+
+
 async def test_document_get_mapping(fake, client):
     fake.on("DocumentGet", {"data": {"document": DOC_NODE}},
             {"data": {"document": {**DOC_NODE, "issue": None, "creator": None,
                                    "project": {"id": "p1", "name": "Orion"}}}})
+    fake.on("DocumentsFiltered", PAGES_NONE)
     assert await client.document_get("dd7c3ea51183") == {
         "id": DOC_NODE["id"], "title": "RET-122 probe doc", "url": DOC_NODE["url"],
         "content": "# Probe v2",
         "issue": {"id": "6e159ea5", "identifier": "RET-161", "title": "RET-148 live test 1"},
-        "project": None, "creator": "Neo", "updated_at": "2026-11-25T20:38:32.055Z"}
+        "project": None, "creator": "Neo", "updated_at": "2026-11-25T20:38:32.055Z",
+        "slug_id": "dd7c3ea51183", "content_id": None,
+        "container": {"kind": "issue", "id": "6e159ea5", "name": "RET-161"},
+        "parent": None, "pages": []}
     (call, *_) = fake.gql_calls("DocumentGet")
     assert call.variables == {"id": "dd7c3ea51183"}
     q = _q(call)
@@ -1145,6 +1166,98 @@ async def test_document_get_mapping(fake, client):
     other = await client.document_get(DOC_NODE["id"])
     assert other["issue"] is None and other["creator"] is None
     assert other["project"] == {"id": "p1", "name": "Orion"}
+    assert other["container"] == {"kind": "project", "id": "p1", "name": "Orion"}
+    assert fake.gql_calls("DocumentInitiative") == []  # a container was found
+
+
+#: ``document(id: "f8398335-…")`` as RET-310's probe shapes it: a project document with one
+#: page; every container field the main query selects.
+DOC_FULL = {**DOC_NODE, "slugId": "a1b2c3d4e5f6", "documentContentId": "dc-1",
+            "issue": None, "project": None, "team": None, "cycle": None, "release": None,
+            "parentDocument": None, "isWorkspaceLevel": False, "personalUser": None}
+
+
+@pytest.mark.parametrize("fields, container", [
+    ({"issue": {"id": "i1", "identifier": "RET-340", "title": "T"}},
+     {"kind": "issue", "id": "i1", "name": "RET-340"}),
+    ({"project": {"id": "p1", "name": "Orion"}}, {"kind": "project", "id": "p1", "name": "Orion"}),
+    ({"team": {"id": "t1", "key": "RET", "name": "Retail"}},
+     {"kind": "team", "id": "t1", "name": "RET"}),
+    ({"cycle": {"id": "c1", "number": 7, "name": "Sprint 7"}},
+     {"kind": "cycle", "id": "c1", "name": "Sprint 7"}),
+    ({"cycle": {"id": "c1", "number": 7, "name": None}}, {"kind": "cycle", "id": "c1", "name": "7"}),
+    ({"release": {"id": "r1", "name": "1.0"}}, {"kind": "release", "id": "r1", "name": "1.0"}),
+    ({"isWorkspaceLevel": True}, {"kind": "workspace", "id": None, "name": None}),
+    ({"personalUser": {"id": "u1", "name": "Mike"}},
+     {"kind": "personal", "id": "u1", "name": "Mike"}),
+])
+async def test_document_get_container_kinds(fake, client, fields, container):
+    fake.on("DocumentGet", {"data": {"document": {**DOC_FULL, **fields}}})
+    fake.on("DocumentsFiltered", PAGES_NONE)
+    got = await client.document_get("a1b2c3d4e5f6")
+    assert got["container"] == container
+    assert got["slug_id"] == "a1b2c3d4e5f6" and got["content_id"] == "dc-1"
+    assert fake.gql_calls("DocumentInitiative") == []
+
+
+async def test_document_get_query_selects_containers_not_initiative(fake, client):
+    fake.on("DocumentGet", {"data": {"document": {
+        **DOC_FULL, "project": {"id": "p1", "name": "Orion"}}}})
+    fake.on("DocumentsFiltered", PAGES_NONE)
+    await client.document_get("a1b2c3d4e5f6")
+    q = _q(fake.gql_calls("DocumentGet")[0])
+    for field in ("slugId", "documentContentId", "team { id key name }",
+                  "cycle { id number name }", "release { id name }",
+                  "parentDocument { id title }", "isWorkspaceLevel", "personalUser { id name }"):
+        assert field in q
+    assert "initiative" not in q
+
+
+async def test_document_get_parent_and_pages(fake, client):
+    fake.on("DocumentGet", {"data": {"document": {
+        **DOC_FULL, "project": {"id": "p1", "name": "Orion"},
+        "parentDocument": {"id": "d0", "title": "Top"}}}})
+    fake.on("DocumentsFiltered", {"data": {"documents": {"nodes": [
+        {"id": "k1", "title": "Child", "url": "u"}, {"id": "k2", "title": None, "url": "u2"}]}}})
+    got = await client.document_get("a1b2c3d4e5f6")
+    assert got["parent"] == {"id": "d0", "title": "Top"}
+    assert got["pages"] == [{"id": "k1", "title": "Child"}, {"id": "k2", "title": ""}]
+    (pc,) = fake.gql_calls("DocumentsFiltered")
+    # Pages by the resolved UUID (the ref may be a slug id), first 50.
+    assert pc.variables == {"filter": {"parentDocument": {"id": {"eq": DOC_FULL["id"]}}},
+                            "first": 50}
+    assert "documents(filter: $filter, first: $first)" in _q(pc)
+
+
+async def test_document_get_initiative_best_effort(fake, client):
+    """No other container: the initiative is read separately; ``FORBIDDEN`` (no
+    ``initiative:read`` scope) still yields kind ``initiative`` without id/name."""
+    fake.on("DocumentGet", {"data": {"document": DOC_FULL}})
+    fake.on("DocumentsFiltered", PAGES_NONE)
+    fake.on("DocumentInitiative",
+            {"data": {"document": {"initiative": {"id": "n1", "name": "Q1 bets"}}}},
+            {"data": None, "errors": [{"message": "Forbidden", "path": ["document", "initiative"],
+                                       "extensions": {"code": "FORBIDDEN"}}]},
+            {"data": {"document": {"initiative": None}}})
+    assert (await client.document_get("x"))["container"] == {
+        "kind": "initiative", "id": "n1", "name": "Q1 bets"}
+    forbidden = await client.document_get("x")
+    assert forbidden["container"] == {"kind": "initiative", "id": None, "name": None}
+    assert forbidden["title"] == "RET-122 probe doc"  # the read itself still succeeds
+    assert (await client.document_get("x"))["container"] is None
+    ic = fake.gql_calls("DocumentInitiative")[0]
+    assert ic.variables == {"id": DOC_FULL["id"]}
+    assert "initiative { id name }" in _q(ic)
+
+
+async def test_document_get_initiative_other_errors_raise(fake, client):
+    fake.on("DocumentGet", {"data": {"document": DOC_FULL}})
+    fake.on("DocumentsFiltered", PAGES_NONE)
+    fake.on("DocumentInitiative", {"errors": [{"message": "boom",
+                                               "extensions": {"code": "INTERNAL_ERROR"}}]})
+    with pytest.raises(LinearError) as ei:
+        await client.document_get("x")
+    assert ei.value.code == "INTERNAL_ERROR"
 
 
 async def test_document_get_not_found_is_none(fake, client):
@@ -1210,6 +1323,118 @@ async def test_document_create_unsuccessful_raises(fake, client):
     for _ in range(2):
         with pytest.raises(LinearError):
             await client.document_create("t", "c", issue_id="i-1", project_id=None)
+
+
+@pytest.mark.parametrize("kw, field", [
+    ({"team_id": "t-1"}, "teamId"), ({"cycle_id": "c-1"}, "cycleId"),
+    ({"release_id": "r-1"}, "releaseId"), ({"parent_id": "d-0"}, "parentDocumentId"),
+    ({"issue_id": "i-1"}, "issueId"), ({"project_id": "p-1"}, "projectId")])
+async def test_document_create_every_container(fake, client, kw, field):
+    fake.on("DocumentCreate",
+            {"data": {"documentCreate": {"success": True, "document": {"id": "d9", "url": "u9"}}}})
+    assert await client.document_create("T", "c", **kw) == {"id": "d9", "url": "u9"}
+    (call,) = fake.gql_calls("DocumentCreate")
+    assert call.variables == {"input": {"title": "T", "content": "c",
+                                        field: next(iter(kw.values()))}}
+
+
+@pytest.mark.parametrize("kw", [
+    {}, {"issue_id": None, "project_id": None},
+    {"issue_id": "i", "project_id": "p"}, {"team_id": "t", "parent_id": "d"},
+    {"cycle_id": "c", "release_id": "r"}])
+async def test_document_create_needs_exactly_one_container(fake, client, kw):
+    with pytest.raises(ValueError):
+        await client.document_create("T", "c", **kw)
+    assert fake.gql_calls() == []
+
+
+@pytest.mark.parametrize("kind, filt", [
+    ("team", {"team": {"id": {"eq": "x-1"}}}),
+    ("cycle", {"cycle": {"id": {"eq": "x-1"}}}),
+    ("release", {"release": {"id": {"eq": "x-1"}}}),
+    ("parent", {"parentDocument": {"id": {"eq": "x-1"}}})])
+async def test_documents_in_filtered_kinds(fake, client, kind, filt):
+    fake.on("DocumentsFiltered", {"data": {"documents": {"nodes": [
+        {"id": "d1", "title": "Spec", "url": "u1", "creator": {"id": "u"}},
+        {"id": "d2", "title": None, "url": "u2", "creator": None}]}}})
+    assert await client.documents_in(kind, "x-1") == [
+        {"id": "d1", "title": "Spec", "url": "u1", "creator_id": "u"},
+        {"id": "d2", "title": "", "url": "u2", "creator_id": None}]
+    (call,) = fake.gql_calls("DocumentsFiltered")
+    assert call.variables == {"filter": filt, "first": 250}
+    assert "nodes { id title url creator { id } }" in _q(call)
+
+
+async def test_documents_in_issue_project_and_wrapper(fake, client):
+    docs = [{"id": "d1", "title": "Spec", "url": "u1", "creator": {"id": "u1"}}]
+    fake.on("IssueDocuments", {"data": {"issue": {"documents": {"nodes": docs}}}})
+    fake.on("ProjectDocuments", {"data": {"project": {"documents": {"nodes": docs}}}})
+    row = {"id": "d1", "title": "Spec", "url": "u1", "creator_id": "u1"}
+    assert await client.documents_in("issue", "i-1") == [row]
+    assert await client.documents_in("project", "p-1") == [row]
+    assert await client.documents_on(issue_id="i-1") == [row]
+    assert [c.variables for c in fake.gql_calls("IssueDocuments")] == [{"id": "i-1"}] * 2
+    assert fake.gql_calls("DocumentsFiltered") == []
+
+
+async def test_documents_in_unknown_kind(fake, client):
+    for kind in ("initiative", "workspace", ""):
+        with pytest.raises(ValueError):
+            await client.documents_in(kind, "x")
+    assert fake.gql_calls() == []
+
+
+async def test_releases(fake, client):
+    fake.on("Releases", {"data": {"releases": {"nodes": [
+        {"id": "r1", "name": "1.0"}, {"id": "r2", "name": None}]}}})
+    assert await client.releases() == [{"id": "r1", "name": "1.0"}, {"id": "r2", "name": ""}]
+    (call,) = fake.gql_calls("Releases")
+    assert "releases(first: 250) { nodes { id name } }" in _q(call)
+
+
+#: ``comment(id: "123f37b1-…")`` (live probe, RET-310): a reply on an issue's document.
+COMMENT_DOC_ID = "123f37b1-deed-42af-bd9e-edd9d7844e55"
+COMMENT_DOC_CONTENT_ID = "e99e5230-53b2-46b6-b2ed-7f218b77996a"
+COMMENT_DOC_DOCUMENT: dict = {
+    "id": "4d3986b1-fc0b-42a9-99d7-bc5a7db39ede", "title": "Probe doc on an issue",
+    "url": "https://linear.app/x/document/probe-doc-on-an-issue-0123456789ab",
+    "slugId": "0123456789ab", "issue": {"id": "iss-340", "identifier": "RET-340"}}
+
+
+def _comment_doc_node(document: dict) -> dict:
+    return {"id": COMMENT_DOC_ID,
+            "documentContent": {"id": COMMENT_DOC_CONTENT_ID, "document": document}}
+
+
+async def test_comment_document(fake, client):
+    fake.on("CommentDocument", {"data": {"comment": _comment_doc_node(COMMENT_DOC_DOCUMENT)}},
+            {"data": {"comment": _comment_doc_node({**COMMENT_DOC_DOCUMENT, "issue": None})}})
+    doc = COMMENT_DOC_DOCUMENT
+    assert await client.comment_document(COMMENT_DOC_ID) == {
+        "id": doc["id"], "title": "Probe doc on an issue", "url": doc["url"],
+        "slug_id": "0123456789ab", "content_id": COMMENT_DOC_CONTENT_ID,
+        "issue_id": "iss-340", "identifier": "RET-340"}
+    no_issue = await client.comment_document(COMMENT_DOC_ID)
+    assert no_issue["issue_id"] is None and no_issue["identifier"] is None
+    call = fake.gql_calls("CommentDocument")[0]
+    assert call.variables == {"id": COMMENT_DOC_ID}
+    assert ("documentContent { id document { id title url slugId issue { id identifier } } }"
+            in _q(call))
+
+
+async def test_comment_document_none_for_issue_comment_or_unknown(fake, client):
+    fake.on("CommentDocument", {"data": {"comment": {"id": "c1", "documentContent": None}}},
+            {"data": {"comment": {"id": "c2", "documentContent": {"id": "dc", "document": None}}}},
+            COMMENT_NOT_FOUND_BODY, {"data": {"comment": None}})
+    for cid in ("c1", "c2", "nope", "null-node"):
+        assert await client.comment_document(cid) is None
+
+
+async def test_comment_create_on_document(fake, client):
+    fake.on("CommentCreate", {"data": {"commentCreate": {"success": True, "comment": {"id": "c9"}}}})
+    assert await client.comment_create_on_document("dc-1", "re", "c1") == "c9"
+    assert fake.gql_calls("CommentCreate")[0].variables == {
+        "input": {"documentContentId": "dc-1", "body": "re", "parentId": "c1"}}
 
 
 async def test_document_update_input(fake, client):

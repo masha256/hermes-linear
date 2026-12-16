@@ -192,9 +192,18 @@ MUTATION_COMMENT_UPDATE = """mutation CommentUpdate($id: String!, $input: Commen
 }"""
 
 # A comment's issue, thread parent and resolution (RET-121 §1.5). Linear refuses a reply's
-# id as ``parentId`` (live probe RET-142), so a thread is one level deep.
+# id as ``parentId`` (live probe RET-142), so a thread is one level deep. A document comment
+# has no issue and a ``documentContent`` (RET-310 §5).
 QUERY_COMMENT_GET = """query CommentGet($id: String!) {
-  comment(id: $id) { id resolvedAt issue { id } parent { id } }
+  comment(id: $id) { id resolvedAt issue { id } parent { id } documentContent { id } }
+}"""
+
+# The document a comment sits on, through its content (RET-310; live probe 2026-12-16).
+QUERY_COMMENT_DOCUMENT = """query CommentDocument($id: String!) {
+  comment(id: $id) {
+    id
+    documentContent { id document { id title url slugId issue { id identifier } } }
+  }
 }"""
 
 MUTATION_COMMENT_RESOLVE = """mutation CommentResolve($id: String!, $resolvingCommentId: String) {
@@ -312,13 +321,36 @@ _UPLOAD_CACHE_CONTROL = "public, max-age=31536000"
 # -- documents and projects (RET-122 spec §1; live probes 2026-11-25) ------
 
 # ``id`` is a UUID or a ``slugId``; an unknown one is ``Entity not found: Document``.
+# ``initiative`` is never selected here: reading it needs ``initiative:read``, which the app
+# lacks (FORBIDDEN); ``QUERY_DOCUMENT_INITIATIVE`` reads it best-effort (RET-310 §9).
 QUERY_DOCUMENT_GET = """query DocumentGet($id: String!) {
   document(id: $id) {
-    id title url content updatedAt
+    id slugId documentContentId title url content updatedAt
     creator { name }
     issue { id identifier title }
     project { id name }
+    team { id key name }
+    cycle { id number name }
+    release { id name }
+    parentDocument { id title }
+    isWorkspaceLevel
+    personalUser { id name }
   }
+}"""
+
+QUERY_DOCUMENT_INITIATIVE = """query DocumentInitiative($id: String!) {
+  document(id: $id) { initiative { id name } }
+}"""
+
+# Documents by container (team / cycle / release) or parent document (pages); ``filter`` is
+# a ``DocumentFilter`` (RET-310 facts).
+QUERY_DOCUMENTS_FILTERED = """query DocumentsFiltered($filter: DocumentFilter, $first: Int!) {
+  documents(filter: $filter, first: $first) { nodes { id title url creator { id } } }
+}"""
+
+# The workspace's releases (none exist yet; shape from the schema, RET-310 §9).
+QUERY_RELEASES = """query Releases {
+  releases(first: 250) { nodes { id name } }
 }"""
 
 QUERY_ISSUE_DOCUMENTS = """query IssueDocuments($id: String!) {
@@ -328,6 +360,14 @@ QUERY_ISSUE_DOCUMENTS = """query IssueDocuments($id: String!) {
 QUERY_PROJECT_DOCUMENTS = """query ProjectDocuments($id: String!) {
   project(id: $id) { documents(first: 250) { nodes { id title url creator { id } } } }
 }"""
+
+#: ``documents_in`` kinds read through their owner (a null owner is NOT_FOUND) and those
+#: read with a ``DocumentFilter`` field; ``document_get`` lists the first 50 pages.
+_DOCUMENTS_OF = {"issue": (QUERY_ISSUE_DOCUMENTS, "issue"),
+                 "project": (QUERY_PROJECT_DOCUMENTS, "project")}
+_DOCUMENT_FILTER_FIELD = {"team": "team", "cycle": "cycle", "release": "release",
+                          "parent": "parentDocument"}
+_PAGES_FIRST = 50
 
 MUTATION_DOCUMENT_CREATE = """mutation DocumentCreate($input: DocumentCreateInput!) {
   documentCreate(input: $input) { success document { id url } }
@@ -865,7 +905,8 @@ class LinearClient:
         return self._require_success(data, "commentCreate")["comment"]["id"]
 
     async def comment_get(self, comment_id: str) -> dict | None:
-        """``{id, issue_id, parent_id, resolved_at}``; ``None`` for an unknown comment."""
+        """``{id, issue_id, parent_id, resolved_at, document_content_id}``; ``None`` for an
+        unknown comment. ``document_content_id`` is set on a document comment only."""
         try:
             data = await self.gql(QUERY_COMMENT_GET, {"id": comment_id})
         except LinearError as exc:
@@ -877,7 +918,37 @@ class LinearClient:
             return None
         return {"id": c["id"], "issue_id": (c.get("issue") or {}).get("id"),
                 "parent_id": (c.get("parent") or {}).get("id"),
-                "resolved_at": c.get("resolvedAt")}
+                "resolved_at": c.get("resolvedAt"),
+                "document_content_id": (c.get("documentContent") or {}).get("id")}
+
+    async def comment_document(self, comment_id: str) -> dict | None:
+        """The document of a document comment: ``{id, title, url, slug_id, content_id,
+        issue_id, identifier}`` (``issue_id``/``identifier`` ``None`` off an issue).
+        ``None`` for an unknown comment or one not on a document."""
+        try:
+            data = await self.gql(QUERY_COMMENT_DOCUMENT, {"id": comment_id})
+        except LinearError as exc:
+            if exc.code == "NOT_FOUND":
+                return None
+            raise
+        content = (data.get("comment") or {}).get("documentContent")
+        if not isinstance(content, dict):
+            return None
+        doc = content.get("document")
+        if not isinstance(doc, dict) or not doc.get("id"):
+            return None
+        issue = doc.get("issue") or {}
+        return {"id": doc["id"], "title": doc.get("title") or "", "url": doc.get("url"),
+                "slug_id": doc.get("slugId"), "content_id": content.get("id"),
+                "issue_id": issue.get("id"), "identifier": issue.get("identifier")}
+
+    async def comment_create_on_document(self, content_id: str, body: str,
+                                         parent_id: str) -> str:
+        """``commentCreate`` replying in a document thread: Linear needs the document
+        content id with the ``parentId`` (``parentId`` alone is refused; RET-310 probe)."""
+        data = await self.gql(MUTATION_COMMENT_CREATE, {"input": {
+            "documentContentId": content_id, "body": body, "parentId": parent_id}})
+        return self._require_success(data, "commentCreate")["comment"]["id"]
 
     async def comment_resolve(self, comment_id: str, resolving_comment_id: str) -> None:
         """``commentResolve`` of thread ``comment_id`` by the reply ``resolving_comment_id``.
@@ -1061,10 +1132,47 @@ class LinearClient:
         return [{"id": d["id"], "title": d.get("title") or "", "url": d.get("url")}
                 for d in LinearClient._nodes(conn)]
 
+    @staticmethod
+    def _container(d: dict) -> dict | None:
+        """``{kind, id, name}`` of the main query's container fields, first set wins;
+        ``None`` when none is set (then only an initiative is left)."""
+        def ref(kind: str, node: Any, name: Any) -> dict | None:
+            return ({"kind": kind, "id": node.get("id"), "name": name(node)}
+                    if isinstance(node, dict) else None)
+
+        def cycle_name(c: dict) -> str | None:
+            return c.get("name") or (str(c["number"]) if c.get("number") is not None else None)
+
+        found = (ref("issue", d.get("issue"), lambda n: n.get("identifier"))
+                 or ref("project", d.get("project"), lambda n: n.get("name"))
+                 or ref("team", d.get("team"), lambda n: n.get("key"))
+                 or ref("cycle", d.get("cycle"), cycle_name)
+                 or ref("release", d.get("release"), lambda n: n.get("name")))
+        if found is None and d.get("isWorkspaceLevel"):
+            found = {"kind": "workspace", "id": None, "name": None}
+        return found or ref("personal", d.get("personalUser"), lambda n: n.get("name"))
+
+    async def _initiative(self, doc_id: str) -> dict | None:
+        """Best-effort initiative container: the app lacks ``initiative:read``, so a
+        ``FORBIDDEN`` is an initiative it cannot name (no other container is left)."""
+        try:
+            data = await self.gql(QUERY_DOCUMENT_INITIATIVE, {"id": doc_id})
+        except LinearError as exc:
+            if exc.code == "FORBIDDEN":
+                return {"kind": "initiative", "id": None, "name": None}
+            raise
+        n = (data.get("document") or {}).get("initiative")
+        return ({"kind": "initiative", "id": n.get("id"), "name": n.get("name")}
+                if isinstance(n, dict) else None)
+
     async def document_get(self, ref: str) -> dict | None:
         """A document by UUID or ``slugId``: ``{id, title, url, content, issue: {id,
         identifier, title} | None, project: {id, name} | None, creator: name | None,
-        updated_at}``. ``None`` when Linear says not found (or answers null)."""
+        updated_at, slug_id, content_id, container: {kind, id, name} | None, parent: {id,
+        title} | None, pages: [{id, title}]}``. ``container.kind`` is one of ``issue
+        project team cycle release initiative workspace personal`` (name: identifier, name,
+        key, cycle name or number, …); ``pages`` are the first 50 child pages. ``None``
+        when Linear says not found (or answers null)."""
         try:
             data = await self.gql(QUERY_DOCUMENT_GET, {"id": ref})
         except LinearError as exc:
@@ -1074,7 +1182,10 @@ class LinearClient:
         d = data.get("document")
         if not isinstance(d, dict) or not d.get("id"):
             return None
-        issue, project = d.get("issue"), d.get("project")
+        issue, project, parent = d.get("issue"), d.get("project"), d.get("parentDocument")
+        container = self._container(d) or await self._initiative(d["id"])
+        pages = await self._documents_filtered(
+            {"parentDocument": {"id": {"eq": d["id"]}}}, _PAGES_FIRST)
         return {
             "id": d["id"], "title": d.get("title") or "", "url": d.get("url"),
             "content": d.get("content") or "",
@@ -1084,38 +1195,69 @@ class LinearClient:
                         if isinstance(project, dict) else None),
             "creator": (d.get("creator") or {}).get("name"),
             "updated_at": d.get("updatedAt"),
+            "slug_id": d.get("slugId"), "content_id": d.get("documentContentId"),
+            "container": container,
+            "parent": ({"id": parent.get("id"), "title": parent.get("title") or ""}
+                       if isinstance(parent, dict) else None),
+            "pages": [{"id": p["id"], "title": p["title"]} for p in pages],
         }
 
-    async def documents_on(self, issue_id: str | None = None,
-                           project_id: str | None = None) -> list[dict]:
-        """``[{id, title, url, creator_id}]``: the first 250 documents of exactly one of an
-        issue or a project (``creator_id`` is ``None`` without a creator, e.g. a deleted
-        user). A null issue/project is ``NOT_FOUND``."""
-        if (issue_id is None) == (project_id is None):
-            raise ValueError("documents_on needs exactly one of issue_id and project_id")
-        query, key, ref = ((QUERY_ISSUE_DOCUMENTS, "issue", issue_id) if issue_id is not None
-                           else (QUERY_PROJECT_DOCUMENTS, "project", project_id))
-        node = (await self.gql(query, {"id": ref})).get(key)
-        if not isinstance(node, dict):
-            raise LinearError(f"{key} not found", code="NOT_FOUND")
-        conn = node.get("documents")
+    async def _documents_filtered(self, filter: dict, first: int) -> list[dict]:  # noqa: A002
+        conn = (await self.gql(QUERY_DOCUMENTS_FILTERED,
+                               {"filter": filter, "first": first})).get("documents")
         return [{**row, "creator_id": (d.get("creator") or {}).get("id")}
                 for row, d in zip(self._doc_rows(conn), self._nodes(conn))]
 
-    async def document_create(self, title: str, content: str, *, issue_id: str | None,
-                              project_id: str | None) -> dict:
-        """``documentCreate`` on an issue or a project (at most one); returns ``{id, url}``.
-        Linear does not refuse a duplicate title (brainstorm probe)."""
-        if issue_id is not None and project_id is not None:
-            raise ValueError("document_create takes issue_id or project_id, not both")
-        inp: dict[str, Any] = {"title": title, "content": content}
+    async def documents_in(self, kind: str, id: str) -> list[dict]:  # noqa: A002
+        """``[{id, title, url, creator_id}]``: the first 250 documents in a container
+        (``kind`` ``issue``, ``project``, ``team``, ``cycle`` or ``release``) or under a
+        parent document (``parent``). ``creator_id`` is ``None`` without a creator. A null
+        issue/project is ``NOT_FOUND``; another unknown container lists nothing."""
+        if kind in _DOCUMENTS_OF:
+            query, key = _DOCUMENTS_OF[kind]
+            node = (await self.gql(query, {"id": id})).get(key)
+            if not isinstance(node, dict):
+                raise LinearError(f"{key} not found", code="NOT_FOUND")
+            conn = node.get("documents")
+            return [{**row, "creator_id": (d.get("creator") or {}).get("id")}
+                    for row, d in zip(self._doc_rows(conn), self._nodes(conn))]
+        if kind not in _DOCUMENT_FILTER_FIELD:
+            raise ValueError(f"documents_in: unknown container kind {kind!r}")
+        return await self._documents_filtered(
+            {_DOCUMENT_FILTER_FIELD[kind]: {"id": {"eq": id}}}, _PAGE_SIZE)
+
+    async def documents_on(self, issue_id: str | None = None,
+                           project_id: str | None = None) -> list[dict]:
+        """``documents_in`` for exactly one of an issue or a project."""
+        if (issue_id is None) == (project_id is None):
+            raise ValueError("documents_on needs exactly one of issue_id and project_id")
         if issue_id is not None:
-            inp["issueId"] = issue_id
-        if project_id is not None:
-            inp["projectId"] = project_id
-        data = await self.gql(MUTATION_DOCUMENT_CREATE, {"input": inp})
+            return await self.documents_in("issue", issue_id)
+        return await self.documents_in("project", project_id or "")
+
+    async def document_create(self, title: str, content: str, *, issue_id: str | None = None,
+                              project_id: str | None = None, team_id: str | None = None,
+                              cycle_id: str | None = None, release_id: str | None = None,
+                              parent_id: str | None = None) -> dict:
+        """``documentCreate`` in exactly one container (issue, project, team, cycle,
+        release) or under a parent document (a page inherits its parent's container);
+        returns ``{id, url}``. Zero or several ids: ``ValueError`` before any request.
+        Linear does not refuse a duplicate title (brainstorm probe)."""
+        ids = {"issueId": issue_id, "projectId": project_id, "teamId": team_id,
+               "cycleId": cycle_id, "releaseId": release_id, "parentDocumentId": parent_id}
+        given = {k: v for k, v in ids.items() if v is not None}
+        if len(given) != 1:
+            raise ValueError("document_create takes exactly one container or parent id")
+        data = await self.gql(MUTATION_DOCUMENT_CREATE,
+                              {"input": {"title": title, "content": content, **given}})
         doc = self._payload(data, "documentCreate", "document")
         return {"id": doc["id"], "url": doc.get("url")}
+
+    async def releases(self) -> list[dict]:
+        """``[{id, name}]``: the workspace's first 250 releases."""
+        data = await self.gql(QUERY_RELEASES)
+        return [{"id": r["id"], "name": r.get("name") or ""}
+                for r in self._nodes(data.get("releases"))]
 
     async def document_update(self, doc_id: str, fields: dict) -> dict:
         """``documentUpdate`` of ``title`` / ``content`` only; returns ``{id, url}``. Any

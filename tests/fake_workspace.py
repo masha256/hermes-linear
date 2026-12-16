@@ -66,6 +66,18 @@ Usage::
   ``milestone_update`` as probed (RET-166): ``targetDate: null`` clears, ``description``
   null or ``""`` leaves the description unchanged.
 
+- document containers and comments (RET-310): documents also carry ``contentId``, ``team``,
+  ``cycle``, ``release`` and ``parent`` (``add_document(team=/cycle=/release=/parent=)``; a
+  page takes its parent's container, as probed). ``document_get`` adds ``slug_id``,
+  ``content_id``, ``container`` (issue/project/team/cycle/release kinds only), ``parent``,
+  ``pages``; ``documents_in(kind, id)``; ``document_create`` takes exactly one container or
+  ``parent_id`` (else ``ValueError``) and records ``(title, content, issue_id, project_id)``
+  plus ``{kwarg: id}`` for the new kinds; ``releases`` reads ``releases_rows``
+  (``add_release``). Document comments (``add_document_comment``) have ``issue`` ``None``
+  and a ``document_content``; ``comment_get`` returns it as ``document_content_id``;
+  ``comment_document`` / ``comment_create_on_document`` (top-level parent of the same
+  content, else ``INPUT_ERROR`` "incorrect parent").
+
 Later tasks extend it; keep each addition small and listed here.
 """
 
@@ -158,6 +170,7 @@ class FakeWorkspace:
         self.projects_rows: list[dict] = [dict(p) for p in DEFAULT_PROJECTS]
         self.cycles_rows: dict[str, list[dict]] = {}
         self.milestones_rows: dict[str, list[dict]] = {}
+        self.releases_rows: list[dict] = []  # {id, name} (RET-310; add_release seeds one)
         self.uploads: dict[str, dict] = {}  # asset URL -> {name, content_type, data}
         self.attachments: dict[str, dict] = {}  # id -> {id, issue, url, title, subtitle}
         self.relations: dict[str, dict] = {}  # id -> {id, type, issue, related}
@@ -214,7 +227,8 @@ class FakeWorkspace:
                     parent: str | None = None, resolved_at: str | None = None) -> str:
         cid = f"comment-{next(self._ids)}"
         self.comments[cid] = {"id": cid, "issue": self.issue(issue_id)["id"], "body": body,
-                              "user": user, "parent": parent, "resolved_at": resolved_at}
+                              "user": user, "parent": parent, "resolved_at": resolved_at,
+                              "document_content": None}
         return cid
 
     # -- inspection ----------------------------------------------------
@@ -233,7 +247,7 @@ class FakeWorkspace:
             "attachment_create", "attachment_link_url", "attachment_link_github_pr",
             "relation_create", "comment_resolve", "document_create", "document_update",
             "project_update_create", "milestone_create", "milestone_update",
-            "project_link_create"}]
+            "project_link_create", "comment_create_on_document"}]
 
     def default_state(self, team: str) -> str:
         """The team's first ``backlog``/``unstarted`` state (see the module docstring)."""
@@ -365,7 +379,8 @@ class FakeWorkspace:
         if c is None:
             return None
         return {"id": c["id"], "issue_id": c["issue"], "parent_id": c["parent"],
-                "resolved_at": c["resolved_at"]}
+                "resolved_at": c["resolved_at"],
+                "document_content_id": c.get("document_content")}
 
     async def comment_resolve(self, comment_id: str, resolving_comment_id: str) -> None:
         self.calls.append(("comment_resolve", (comment_id, resolving_comment_id)))
@@ -469,19 +484,71 @@ class FakeWorkspace:
 
     # -- documents and projects (RET-163) -------------------------------
     def add_document(self, title: str, content: str = "", *, issue: str | None = None,
-                     project: str | None = None, creator: str = VIEWER) -> str:
-        """Seed a document on an issue (UUID or identifier) or a project; returns its id."""
+                     project: str | None = None, team: str | None = None,
+                     cycle: str | None = None, release: str | None = None,
+                     parent: str | None = None, creator: str = VIEWER) -> str:
+        """Seed a document on an issue (UUID or identifier), a project, a team, a cycle or
+        a release, or a page under ``parent`` (which takes the parent's container, as
+        Linear does); returns its id."""
         n = next(self._ids)
         # UUID-shaped like Linear's (``linear_document`` refuses an id that is neither a
         # UUID nor a slug id); the slug id is 12 hex digits, as live ones are.
         did, slug = f"00000000-0000-4000-8000-{n:012x}", f"{n:012x}"
+        box = {"issue": self.issue(issue)["id"] if issue else None,
+               "project": self._proj(project)["id"] if project else None,
+               "team": self._team(team)["id"] if team else None,
+               "cycle": self._cycle(cycle)["id"] if cycle else None,
+               "release": self._release(release)["id"] if release else None}
+        parent_id = None
+        if parent:
+            top = self._doc(parent)
+            if top is None:
+                raise _not_found("Document")
+            box, parent_id = {k: top[k] for k in box}, top["id"]
         self.documents[did] = {
-            "id": did, "slugId": slug, "title": title, "content": content,
-            "url": f"https://linear.app/x/document/doc-{slug}",
-            "issue": self.issue(issue)["id"] if issue else None,
-            "project": self._proj(project)["id"] if project else None,
-            "creator": creator, "updated_at": "2026-11-25T00:00:00.000Z"}
+            "id": did, "slugId": slug, "contentId": f"content-{slug}", "title": title,
+            "content": content, "url": f"https://linear.app/x/document/doc-{slug}", **box,
+            "parent": parent_id, "creator": creator, "updated_at": "2026-11-25T00:00:00.000Z"}
         return did
+
+    def add_release(self, release_id: str, name: str) -> None:
+        self.releases_rows.append({"id": release_id, "name": name})
+
+    def _team(self, team_id: str) -> dict:
+        found = next((t for t in self.teams_rows if t["id"] == team_id), None)
+        if found is None:
+            raise _not_found("Team")
+        return found
+
+    def _cycle(self, cycle_id: str) -> dict:
+        found = next((c for rows in self.cycles_rows.values() for c in rows
+                      if c["id"] == cycle_id), None)
+        if found is None:
+            raise _not_found("Cycle")
+        return found
+
+    def _release(self, release_id: str) -> dict:
+        found = next((r for r in self.releases_rows if r["id"] == release_id), None)
+        if found is None:
+            raise _not_found("Release")
+        return found
+
+    def _container(self, d: dict) -> dict | None:
+        """``LinearClient.document_get``'s ``container`` for the fake's container kinds."""
+        if d["issue"]:
+            return {"kind": "issue", "id": d["issue"],
+                    "name": self.issues[d["issue"]]["identifier"]}
+        if d["project"]:
+            return {"kind": "project", "id": d["project"], "name": self._proj(d["project"])["name"]}
+        if d["team"]:
+            return {"kind": "team", "id": d["team"], "name": self._team(d["team"])["key"]}
+        if d["cycle"]:
+            c = self._cycle(d["cycle"])
+            return {"kind": "cycle", "id": c["id"], "name": c.get("name") or str(c["number"])}
+        if d["release"]:
+            return {"kind": "release", "id": d["release"],
+                    "name": self._release(d["release"])["name"]}
+        return None
 
     @staticmethod
     def _doc_row(d: dict) -> dict:
@@ -508,11 +575,30 @@ class FakeWorkspace:
             return None
         issue = self.issues[d["issue"]] if d["issue"] else None
         project = self._proj(d["project"]) if d["project"] else None
+        parent = self.documents[d["parent"]] if d["parent"] else None
         return {"id": d["id"], "title": d["title"], "url": d["url"], "content": d["content"],
                 "issue": ({"id": issue["id"], "identifier": issue["identifier"],
                            "title": issue["title"]} if issue else None),
                 "project": {"id": project["id"], "name": project["name"]} if project else None,
-                "creator": self._user_name(d["creator"]), "updated_at": d["updated_at"]}
+                "creator": self._user_name(d["creator"]), "updated_at": d["updated_at"],
+                "slug_id": d["slugId"], "content_id": d["contentId"],
+                "container": self._container(d),
+                "parent": {"id": parent["id"], "title": parent["title"]} if parent else None,
+                "pages": [{"id": p["id"], "title": p["title"]} for p in self.documents.values()
+                          if p["parent"] == d["id"]][:50]}
+
+    async def documents_in(self, kind: str, id: str) -> list[dict]:  # noqa: A002
+        self.calls.append(("documents_in", (kind, id)))
+        if kind == "issue":
+            ref = self.issue(id)["id"]
+        elif kind == "project":
+            ref = self._proj(id)["id"]
+        elif kind in {"team", "cycle", "release", "parent"}:
+            ref = id  # Linear's filter: an unknown container lists nothing
+        else:
+            raise ValueError(f"documents_in: unknown container kind {kind!r}")
+        return [{**self._doc_row(d), "creator_id": d["creator"]}
+                for d in self.documents.values() if d[kind] == ref]
 
     async def documents_on(self, issue_id: str | None = None,
                            project_id: str | None = None) -> list[dict]:
@@ -526,12 +612,65 @@ class FakeWorkspace:
         return [{**self._doc_row(d), "creator_id": d["creator"]}
                 for d in self.documents.values() if d[key] == ref]
 
-    async def document_create(self, title: str, content: str, *, issue_id: str | None,
-                              project_id: str | None) -> dict:
-        self.calls.append(("document_create", (title, content, issue_id, project_id)))
-        assert not (issue_id and project_id), "issue_id and project_id"
-        did = self.add_document(title, content, issue=issue_id, project=project_id)
+    async def document_create(self, title: str, content: str, *, issue_id: str | None = None,
+                              project_id: str | None = None, team_id: str | None = None,
+                              cycle_id: str | None = None, release_id: str | None = None,
+                              parent_id: str | None = None) -> dict:
+        others = {k: v for k, v in (("team_id", team_id), ("cycle_id", cycle_id),
+                                    ("release_id", release_id), ("parent_id", parent_id))
+                  if v is not None}
+        if len([v for v in (issue_id, project_id) if v is not None]) + len(others) != 1:
+            raise ValueError("document_create takes exactly one container or parent id")
+        # Recorded as (title, content, issue_id, project_id), plus {kwarg: id} for the
+        # RET-310 containers.
+        self.calls.append(("document_create", (title, content, issue_id, project_id)
+                           + ((others,) if others else ())))
+        did = self.add_document(title, content, issue=issue_id, project=project_id,
+                                team=team_id, cycle=cycle_id, release=release_id,
+                                parent=parent_id)
         return {"id": did, "url": self.documents[did]["url"]}
+
+    async def releases(self) -> list[dict]:
+        self.calls.append(("releases", None))
+        return [dict(r) for r in self.releases_rows]
+
+    # -- document comments (RET-310) ------------------------------------
+    def add_document_comment(self, doc_id: str, body: str, *, user: str = HUMAN,
+                             parent: str | None = None) -> str:
+        """Seed a comment in a document's thread (``issue`` is ``None``)."""
+        d = self._doc(doc_id)
+        if d is None:
+            raise _not_found("Document")
+        cid = f"comment-{next(self._ids)}"
+        self.comments[cid] = {"id": cid, "issue": None, "document_content": d["contentId"],
+                              "body": body, "user": user, "parent": parent,
+                              "resolved_at": None}
+        return cid
+
+    async def comment_document(self, comment_id: str) -> dict | None:
+        self.calls.append(("comment_document", comment_id))
+        c = self.comments.get(comment_id)
+        content = (c or {}).get("document_content")
+        d = next((d for d in self.documents.values() if d["contentId"] == content), None)
+        if not content or d is None:
+            return None
+        issue = self.issues[d["issue"]] if d["issue"] else None
+        return {"id": d["id"], "title": d["title"], "url": d["url"], "slug_id": d["slugId"],
+                "content_id": content, "issue_id": issue["id"] if issue else None,
+                "identifier": issue["identifier"] if issue else None}
+
+    async def comment_create_on_document(self, content_id: str, body: str,
+                                         parent_id: str) -> str:
+        self.calls.append(("comment_create_on_document", (content_id, body, parent_id)))
+        parent = self.comments.get(parent_id)
+        # As for issues: the parent must be a top-level comment of this document's thread.
+        if parent is None or parent["parent"] or parent.get("document_content") != content_id:
+            raise LinearError("incorrect parent", code="INPUT_ERROR", status=200)
+        cid = f"comment-{next(self._ids)}"
+        self.comments[cid] = {"id": cid, "issue": None, "document_content": content_id,
+                              "body": body, "user": VIEWER, "parent": parent_id,
+                              "resolved_at": None}
+        return cid
 
     async def document_update(self, doc_id: str, fields: dict) -> dict:
         self.calls.append(("document_update", (doc_id, dict(fields))))
