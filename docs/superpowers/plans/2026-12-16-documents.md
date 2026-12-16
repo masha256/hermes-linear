@@ -34,7 +34,7 @@ Linear: RET-310
 
 ---
 
-### Task 1: Store, ContextItem and digest for document items
+### Task 1: Store, ContextItem and digest for document items — RET-341
 
 **Files:**
 - Modify: `hermes_linear/models.py` (`ContextItem`), `hermes_linear/store.py` (DDL, `Store.__init__` column adds, `add_context`, `pending_context*` reads, new `document_owner`), `hermes_linear/digest.py`
@@ -49,7 +49,7 @@ Linear: RET-310
 - [ ] **Step 4: Run** the two files, then the full suite — all PASS.
 - [ ] **Step 5: Commit** `feat: document items in pending context and digest (<sub-ticket ID>)`.
 
-### Task 2: LinearClient document and comment calls
+### Task 2: LinearClient document and comment calls — RET-342
 
 **Files:**
 - Modify: `hermes_linear/linear_client.py`, `tests/fake_workspace.py` (fake copies of every new/changed method), and any fake client in `tests/test_adapter_inbound.py` that copies a changed method
@@ -70,7 +70,7 @@ Linear: RET-310
 - [ ] **Step 4: Probe the new queries live (read-only).** Write a scratch script (not `python -c`) that imports the worktree's `QUERY_*` constants and runs each through `/home/hermes/.hermes/profiles/neo/skills/software-development/hermes-linear-dev/scripts/linear-query.py` with real ids: comment `123f37b1-deed-42af-bd9e-edd9d7844e55`, documents `4d3986b1-fc0b-42a9-99d7-bc5a7db39ede` (issue doc), `f8398335-d6a3-42fc-8842-713cee405052` (project doc with one page), `1d040aa4-daa3-45b2-a732-8d2d130477a8` (team doc). Record results in the report. No mutations.
 - [ ] **Step 5: Run** the suite — PASS. **Commit** `feat: client calls for document containers, pages and document comments (<sub-ticket ID>)`.
 
-### Task 3: Router — document comments, mention ack
+### Task 3: Router — document comments, mention ack — RET-343
 
 **Files:**
 - Modify: `hermes_linear/router.py` (`RouterContext.document_of`, `_comment` branch, `_document_comment`, `document_targets`), `hermes_linear/models.py` (`DocReply`), `hermes_linear/adapter.py` (build `document_of` on `self._client.comment_document`; handle `DocReply`)
@@ -92,7 +92,7 @@ Linear: RET-310
 - [ ] **Step 3: Implement.** In `_comment`, before the `not issue_id` Ignore: `documentContentId` set and no issue → `return await _document_comment(event, ctx)`. Identifiers for the ack come from `store.ticket(id).identifier` (fall back to the doc's `identifier` for the issue target). First-payload flag: module-level set keyed by profile-independent shape name (`"document_comment"`), as RET-309 did for chats.
 - [ ] **Step 4: Run** the suite — PASS. **Commit** `feat: route document comments to the digest and ack mentions (<sub-ticket ID>)`.
 
-### Task 4: Router — Document webhook
+### Task 4: Router — Document webhook — RET-344
 
 **Files:**
 - Modify: `hermes_linear/router.py` (`_document`, `_HANDLERS["Document"]` echo-filtered)
@@ -106,7 +106,7 @@ Linear: RET-310
 - [ ] **Step 3: Implement** `_document(event, ctx)` per spec §2.
 - [ ] **Step 4: Run** the suite — PASS. **Commit** `feat: document edits, renames and deletes reach the digest (<sub-ticket ID>)`.
 
-### Task 5: `linear_document` — containers, pages, richer `get`
+### Task 5: `linear_document` — containers, pages, richer `get` — RET-345
 
 **Files:**
 - Modify: `hermes_linear/tools_document.py`, `hermes_linear/directory.py` (kind `releases`: fetch `c.releases()`, miss `RELEASE_NOT_FOUND`, candidate keys `("id", "name")`), `hermes_linear/tool_approval.py` (`FIELD_TYPES["linear_document"]` gains `team`, `cycle`, `release`, `parent` as `"string"`), `hermes_linear/skills/manage-superpowers/SKILL.md` (the `linear_document` bullet names the new args; keep ≤150 lines with an equal cut)
@@ -120,7 +120,7 @@ Linear: RET-310
 - [ ] **Step 3: Implement** per spec §4; update the tool schema description (one sentence per action; still names `ALREADY_EXISTS`, `DOCUMENT_NOT_FOUND`, the reserved prefixes).
 - [ ] **Step 4: Run** the suite and `hermes plugins validate .` — PASS / no new private imports. **Commit** `feat: linear_document on teams, cycles, releases and as nested pages (<sub-ticket ID>)`.
 
-### Task 6: `linear_comment` in document threads
+### Task 6: `linear_comment` in document threads — RET-346
 
 **Files:**
 - Modify: `hermes_linear/agent_tools.py` (`_parse_comment`, `_comment`, new `_document_thread`), the `linear_comment` schema description, `hermes_linear/skills/manage-superpowers/SKILL.md` (the `linear_comment` bullet; equal cut)
@@ -134,7 +134,7 @@ Linear: RET-310
 - [ ] **Step 3: Implement** per spec §5. Issue-first resolution: try `_writable`-style issue lookup only for its not-found code; any other refusal from the issue path stands.
 - [ ] **Step 4: Run** the suite — PASS. **Commit** `feat: linear_comment replies in document threads (<sub-ticket ID>)`.
 
-### Task 7: README and docs
+### Task 7: README and docs — RET-347
 
 **Files:**
 - Modify: `README.md` (worktree path `/home/hermes/git/hermes-linear/.worktrees/ret310/README.md`), `hermes_linear/skills/manage-superpowers/SKILL.md` (Spec review gate line: comments on the `Spec:`/`Plan:` documents arrive in the digest; gate answers still go in the ticket thread)
