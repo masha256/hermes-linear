@@ -14,7 +14,8 @@ so they survive a gateway restart (Review Focus 3):
   ``thread_id = <agentSessionId>``.
 
 ``route`` dispatches on payload ``type`` via ``_HANDLERS``. Data-change
-types (``Issue``, ``Comment``, ``Attachment``, ``Project``, ``ProjectUpdate``)
+types (``Issue``, ``Comment``, ``Attachment``, ``Project``, ``ProjectUpdate``,
+``Document``)
 pass the echo filter first and feed the context collector (spec §7.2–7.4):
 only tickets in mode ``delegated`` collect context; bots are context-only and
 exempt from the allowlist; denied humans are dropped.
@@ -833,6 +834,64 @@ async def _document_comment(event: dict, ctx: RouterContext) -> list[Decision]:
     return out
 
 
+# ------------------------------------------------------- Document events
+
+
+def _document_changes(event: dict) -> list[tuple[str, str | None, str | None]]:
+    """``(field, old, new)`` per meaningful change of a ``Document`` event (spec §2).
+
+    Only ``content``/``contentData``, ``title``, ``trashed`` and ``archivedAt`` of an
+    update's ``updatedFrom`` count; ordering, icon, colour and timestamps do not.
+    """
+    data = _d(event.get("data"))
+    action = event.get("action")
+    if action == "create":
+        return [("new", None, _scalar(data.get("title")))]
+    if action == "remove":
+        return [("deleted", None, None)]
+    updated_from = _d(event.get("updatedFrom"))
+    out: list[tuple[str, str | None, str | None]] = []
+    if "content" in updated_from or "contentData" in updated_from:
+        out.append(("edited", None, None))
+    if "title" in updated_from:
+        out.append(("title", _scalar(updated_from["title"]), _scalar(data.get("title"))))
+    trashed = ("trashed" in updated_from and data.get("trashed") is True
+               and updated_from["trashed"] is not True)
+    archived = ("archivedAt" in updated_from and bool(data.get("archivedAt"))
+                and not updated_from["archivedAt"])
+    if trashed or archived:
+        out.append(("deleted", None, None))
+    return out
+
+
+async def _document(event: dict, ctx: RouterContext) -> list[Decision]:
+    """Spec §2: a human's edit, rename, create or delete of a document is digest
+    context for its R1 targets (§3)."""
+    data = _d(event.get("data"))
+    doc_id = data.get("id")
+    issue_id = data.get("issueId") or _d(data.get("issue")).get("id")
+    targets = document_targets(ctx.store, doc_id, issue_id) if doc_id else []
+    _log_document_event("document", event, doc_id, targets)
+    action = event.get("action")
+    if action not in ("create", "update", "remove"):
+        return [Ignore(f"document {action}")]
+    if not doc_id:
+        return [Ignore("document event without id")]
+    changes = _document_changes(event)
+    if not changes:
+        return [Ignore("no meaningful document change")]
+    if not targets:
+        return [Ignore("document not routed")]
+    if not await _context_allowed(event, ctx):
+        return [Ignore("denied actor")]
+    actor, at, title = _actor_name(event), _at(event), data.get("title") or ""
+    return [AddContext(tuple(
+        ContextItem(issue_id=t, kind="document", field=f, old=o, new=n,
+                    actor=actor, at=at, document=title)
+        for t in targets for f, o, n in changes
+    ))]
+
+
 # ------------------------------------------------------------ Attachment
 
 
@@ -953,6 +1012,7 @@ _HANDLERS: dict[str, _Handler] = {
     "Attachment": _echo_filtered(_attachment),
     "Project": _echo_filtered(_project),
     "ProjectUpdate": _echo_filtered(_project_update),
+    "Document": _echo_filtered(_document),
     "OAuthApp": _oauth_app,
     "AppUserNotification": _log_only,
     "PermissionChange": _log_only,

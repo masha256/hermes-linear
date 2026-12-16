@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import logging
 
 import pytest
 
 from conftest import load_fixture
 from hermes_linear.constants import DESCRIPTION_SNIPPET
+from hermes_linear.digest import HEADER, fold
 from hermes_linear.models import (
     AddContext,
     AwaitDelegation,
@@ -790,3 +792,182 @@ async def test_project_comment_still_not_on_an_issue(store):
     del ev["data"]["documentContentId"]
     ev["data"]["projectUpdateId"] = "pu-1"
     assert await route(ev, _doc_ctx(store)) == [Ignore("comment not on an issue")]
+
+
+# ------------------------------------------------- Document events (RET-344)
+
+DOC_AT = "2026-12-16T18:00:00.000Z"
+PROJECT_DOC = "f8398335-0000-4000-8000-0000000000f8"  # a project document (no issue)
+
+
+def _doc_event(action="update", updated_from=None, *, doc_id=DOC_ID, issue=DOC_ISSUE,
+               title=DOC_TITLE, actor=HUMAN, **data):
+    """A ``Document`` data-change webhook built from spec §2 (no live payload seen yet)."""
+    ev = {
+        "action": action, "type": "Document", "createdAt": DOC_AT,
+        "actor": {"id": actor, "name": "Mike", "type": "user"},
+        "data": {"id": doc_id, "title": title, "issueId": issue, "projectId": None,
+                 "slugId": DOC_SLUG, "creatorId": HUMAN, "trashed": None,
+                 "archivedAt": None, "updatedAt": DOC_AT, **data},
+        "url": f"https://linear.app/x/document/{DOC_SLUG}",
+        "organizationId": "00000000-0000-4000-8000-0000000000aa",
+        "webhookId": "00000000-0000-4000-8000-0000000000bb",
+    }
+    if updated_from is not None:
+        ev["updatedFrom"] = updated_from
+    return ev
+
+
+def _doc_item(field, old=None, new=None, issue_id=DOC_ISSUE):
+    return ContextItem(issue_id=issue_id, kind="document", field=field, old=old, new=new,
+                       actor="Mike", at=DOC_AT, document=DOC_TITLE)
+
+
+@pytest.mark.parametrize("key", ["content", "contentData"])
+async def test_document_edit(ctx, store, key):
+    _tickets(store)
+    ev = _doc_event(updated_from={key: "old body", "updatedAt": "t0"})
+    assert _items(await route(ev, ctx)) == (_doc_item("edited"),)
+
+
+async def test_document_title_change(ctx, store):
+    _tickets(store)
+    ev = _doc_event(updated_from={"title": "Old name", "updatedAt": "t0"}, title="New name")
+    (item,) = _items(await route(ev, ctx))
+    assert (item.field, item.old, item.new, item.document) == (
+        "title", "Old name", "New name", "New name")
+
+
+@pytest.mark.parametrize("updated_from,data", [
+    ({"trashed": False}, {"trashed": True}),
+    ({"trashed": None}, {"trashed": True}),
+    ({"archivedAt": None}, {"archivedAt": DOC_AT}),
+    ({"trashed": False, "archivedAt": None}, {"trashed": True, "archivedAt": DOC_AT}),
+])
+async def test_document_trashed_is_deleted(ctx, store, updated_from, data):
+    _tickets(store)
+    ev = _doc_event(updated_from=updated_from, **data)
+    assert _items(await route(ev, ctx)) == (_doc_item("deleted"),)
+
+
+@pytest.mark.parametrize("updated_from,data", [
+    ({"trashed": True}, {"trashed": False}),            # restored from the trash
+    ({"archivedAt": DOC_AT}, {"archivedAt": None}),     # unarchived
+])
+async def test_document_restore_not_meaningful(ctx, store, updated_from, data):
+    _tickets(store)
+    ev = _doc_event(updated_from=updated_from, **data)
+    assert await route(ev, ctx) == [Ignore("no meaningful document change")]
+
+
+async def test_document_remove_is_deleted(ctx, store):
+    _tickets(store)
+    assert _items(await route(_doc_event("remove"), ctx)) == (_doc_item("deleted"),)
+
+
+async def test_document_create_on_delegated_ticket(ctx, store):
+    _tickets(store, record=False)
+    (item,) = _items(await route(_doc_event("create"), ctx))
+    assert item == _doc_item("new", new=DOC_TITLE)
+
+
+async def test_document_edit_and_rename_together(ctx, store):
+    _tickets(store)
+    ev = _doc_event(updated_from={"content": "x", "title": "Old"})
+    assert [(i.field, i.old) for i in _items(await route(ev, ctx))] == [
+        ("edited", None), ("title", "Old")]
+
+
+@pytest.mark.parametrize("updated_from", [
+    {"sortOrder": 1.5},
+    {"icon": "Book", "color": "#fff"},
+    {"subDocumentSortOrder": 2, "updatedAt": "t0"},
+    {"updatedAt": "t0"},
+    {},
+])
+async def test_document_update_without_meaningful_change(ctx, store, updated_from):
+    _tickets(store)
+    ev = _doc_event(updated_from=updated_from)
+    assert await route(ev, ctx) == [Ignore("no meaningful document change")]
+
+
+async def test_document_event_echo(ctx, store):
+    _tickets(store)
+    ev = _doc_event(updated_from={"content": "x"}, actor=APP)
+    assert await route(ev, ctx) == [Ignore("echo")]
+    assert await route(_doc_event("create", actor=APP), ctx) == [Ignore("echo")]
+
+
+async def test_document_event_denied_actor(store):
+    _tickets(store)
+    ctx = RouterContext(store=store, app_user_id=APP, allowed=_no, app_user_handle=HANDLE)
+    out = await route(_doc_event(updated_from={"content": "x"}), ctx)
+    assert out == [Ignore("denied actor")]
+
+
+async def test_document_event_bot_actor_exempt(store):
+    _tickets(store)
+    ctx = RouterContext(store=store, app_user_id=APP, allowed=_no, app_user_handle=HANDLE)
+    ev = _doc_event(updated_from={"content": "x"})
+    ev["actor"]["type"] = "integration"
+    assert [i.field for i in _items(await route(ev, ctx))] == ["edited"]
+
+
+@pytest.mark.parametrize("issue,owner,record,doc_issue,expected", [
+    (True, False, True, DOC_ISSUE, [DOC_ISSUE]),
+    (False, True, True, DOC_ISSUE, [OWNER]),
+    (True, True, True, DOC_ISSUE, [DOC_ISSUE, OWNER]),
+    (False, True, True, None, [OWNER]),        # a project doc: its recorded owner
+])
+async def test_document_event_targets(ctx, store, issue, owner, record, doc_issue, expected):
+    _tickets(store, issue=issue, owner=owner, record=record)
+    ev = _doc_event(updated_from={"content": "x"}, issue=doc_issue)
+    assert [i.issue_id for i in _items(await route(ev, ctx))] == expected
+
+
+async def test_document_event_project_doc_by_payload_id(ctx, store):
+    _tickets(store, issue=False, owner=True, record=False)
+    store.record_document(OWNER, PROJECT_DOC)
+    ev = _doc_event(updated_from={"content": "x"}, doc_id=PROJECT_DOC, issue=None)
+    assert [i.issue_id for i in _items(await route(ev, ctx))] == [OWNER]
+    # another document with no issue and no recorded owner routes nowhere
+    other = _doc_event(updated_from={"content": "x"}, issue=None)
+    store.set_mode(OWNER, "untouched", 1)
+    assert await route(other, ctx) == [Ignore("document not routed")]
+
+
+async def test_document_event_not_routed(ctx, store):
+    _tickets(store, issue=False, owner=False)
+    assert await route(_doc_event(updated_from={"content": "x"}), ctx) == [
+        Ignore("document not routed")]
+
+
+async def test_document_other_action_ignored(ctx, store):
+    _tickets(store)
+    assert await route(_doc_event("restore"), ctx) == [Ignore("document restore")]
+
+
+async def test_document_edit_burst_one_digest_line(ctx, store):
+    """Review Focus 2: human edit, app echo, human edit, human edit -> one Edited line."""
+    _tickets(store)
+    for actor in (HUMAN, APP, HUMAN, HUMAN):
+        out = await route(_doc_event(updated_from={"content": "x"}, actor=actor), ctx)
+        for d in out:
+            if isinstance(d, AddContext):
+                store.add_context(d.items)
+    items = store.pending_context(DOC_ISSUE)
+    assert len(items) == 3
+    assert fold(items) == f'{HEADER}\n- [Document "{DOC_TITLE}"] Edited (Mike)'
+
+
+async def test_first_document_event_logged_in_full_once(ctx, store, caplog):
+    _tickets(store)
+    with caplog.at_level(logging.INFO, logger="hermes_linear.router"):
+        await route(_doc_event(updated_from={"content": "x"}), ctx)
+        await route(_doc_event(updated_from={"title": "Old"}), ctx)
+    msgs = [r.getMessage() for r in caplog.records if r.name == "hermes_linear.router"]
+    full = [m for m in msgs if "payload=" in m]
+    assert len(full) == 1 and '"type": "Document"' in full[0]
+    assert full[0].startswith("linear: first document event; document " + DOC_ID)
+    assert f"linear: document on document {DOC_ID} (update); targets ['{DOC_ISSUE}']" \
+        in msgs
