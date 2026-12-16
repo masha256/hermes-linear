@@ -49,10 +49,17 @@ def doc_content(p: Path) -> str:
     return sync.document_content(text, sync.source_info(p))[0]
 
 
-def expected_part(p: Path, doc: dict, tickets: dict[int, str], summary: str = SUMMARY,
-                  title: str = TITLE) -> str:
+def expected_part(p: Path, doc: dict, summary: str = SUMMARY, title: str = TITLE) -> str:
     source = sync.source_line("Plan", title, doc["url"], sync.source_info(p))
-    return sync.plan_part(summary, source, parse_plan(p.read_text(encoding="utf-8")), tickets)
+    return sync.plan_part(summary, source)
+
+
+#: A plan part in the pre-RET-325 layout, as Linear stores it (blank line after the bar
+#: and after ``**Tasks:**``, ``* `` bullets, ``<url>`` links).
+OLD_PLAN_PART = (f"---\n\n{MARKER}\nThe old plan summary.\n\n**Plan:** [Plan: Thing](<https://"
+                 "linear.app/x/document/p>) · source [docs/plan.md @ abc1234](<https://example."
+                 "invalid/plan.md>)\n\n**Tasks:**\n\n* T1 · Alpha — RET-5\n* T2 · Beta — RET-6\n"
+                 "* T3 · Gamma — RET-7")
 
 PLAN = """# Thing — Implementation Plan
 
@@ -250,38 +257,29 @@ def test_task_title():
 
 
 def test_plan_part():
-    tasks = [PlanTask(1, "Alpha", None, "", 1), PlanTask(2, "Beta", None, "", 5)]
-    assert sync.plan_part("Sum.", "**Plan:** [P](u)", tasks, {1: "RET-2", 2: "RET-3"}) == (
-        f"---\n{MARKER}\nSum.\n\n**Plan:** [P](u)\n\n**Tasks:**\n\n"
-        "- T1 · Alpha — RET-2\n- T2 · Beta — RET-3")
-    # a task the sync refused (errors) has no ticket: its line carries no ID
-    assert sync.plan_part("S", "src", tasks, {2: "RET-3"}).endswith(
-        "- T1 · Alpha\n- T2 · Beta — RET-3")
-    before, part = sync.split_plan_part(f"Above.\n\n{sync.plan_part('S', 'src', tasks, {})}")
-    assert before == "Above.\n\n" and part.startswith("---\n" + MARKER)
+    """RET-325: the bar, the marker, the summary and the source line; no task list (the
+    sub-issues panel, the Plan: document and the plan file's headings carry it)."""
+    assert sync.plan_part("Sum.", "**Plan:** [P](u)") == (
+        f"---\n{MARKER}\nSum.\n\n**Plan:** [P](u)")
+    before, part = sync.split_plan_part(f"Above.\n\n{sync.plan_part('S', 'src')}")
+    assert before == "Above.\n\n" and part == f"---\n{MARKER}\nS\n\nsrc"
+    # an old-layout part (task list included) is still split off whole, to the end
+    before, part = sync.split_plan_part(f"Above.\n\n{OLD_PLAN_PART}")
+    assert before == "Above.\n\n" and part == OLD_PLAN_PART
 
 
-def test_fit_plan_part_cuts_tasks_then_summary():
-    tasks = [PlanTask(n, f"Task number {n}", None, "", n) for n in range(1, 201)]
-    tickets = {n: f"RET-{1000 + n}" for n in range(1, 201)}
-    full = sync.plan_part("Sum.", "src", tasks, tickets)
-    assert sync.fit_plan_part("Sum.", "src", tasks, tickets, 10**6) == full
-    room = sync.utf16_len(full) // 2
-    cut = sync.fit_plan_part("Sum.", "src", tasks, tickets, room)
-    assert sync.utf16_len(cut) <= room
-    head, _, rest = cut.partition("**Tasks:**\n\n")
-    assert head == f"---\n{MARKER}\nSum.\n\nsrc\n\n"  # the summary is whole
-    lines = rest.split("\n")
-    kept = lines[:-1]
-    assert 0 < len(kept) < 200
-    assert kept == full.partition("**Tasks:**\n\n")[2].split("\n")[:len(kept)]  # whole lines
-    assert lines[-1] == f"- … {200 - len(kept)} more tasks in the plan document"
-    # no room even for the note and the whole summary: the summary is cut too
+def test_fit_plan_part_cuts_only_the_summary():
+    full = sync.plan_part("Sum.", "src")
+    assert sync.fit_plan_part("Sum.", "src", 10**6) == full
+    assert sync.fit_plan_part("Sum.", "src", sync.utf16_len(full)) == full
     big = "word " * 2000
-    tiny = sync.fit_plan_part(big, "src", tasks, tickets, 3000)
-    assert sync.utf16_len(tiny) <= 3000
-    assert tiny.startswith(f"---\n{MARKER}\nword ") and sync.TRUNCATED in tiny
-    assert tiny.endswith("- … 200 more tasks in the plan document")
+    cut = sync.fit_plan_part(big, "src", 3000)
+    assert sync.utf16_len(cut) <= 3000
+    assert cut.startswith(f"---\n{MARKER}\nword ") and cut.endswith("…\n\nsrc")
+    assert sync.TRUNCATED in cut
+    # best effort below the fixed lines: the bar, marker and source line are never cut
+    tiny = sync.fit_plan_part(big, "src", 5)
+    assert tiny.startswith(f"---\n{MARKER}\n") and tiny.endswith("\n\n…\n\nsrc")
 
 
 def desc(p: Path, n: int, body: str) -> str:
@@ -623,10 +621,9 @@ def test_plan_doc_created_and_part_appended(pin_ctx, ws, plan, adapter):
     assert "comment" not in out and "comment_inline" not in out
     assert adapter._store.documents_by(SELF) == {doc["id"]}
     d = ws.issue(SELF)["description"]
-    assert d == f"{SPEC_DESC}\n\n{expected_part(plan, doc, out['tasks'])}"
+    assert d == f"{SPEC_DESC}\n\n{expected_part(plan, doc)}"
     assert d.startswith(SPEC_DESC + "\n\n---\n" + MARKER + "\n" + SUMMARY + "\n\n**Plan:** [")
-    for n, ident in out["tasks"].items():  # the task lines carry the new IDs
-        assert f"\n- {task_title(parse_plan(PLAN)[n - 1])} — {ident}" in d
+    assert "**Tasks:**" not in d and "T1 · Alpha" not in d  # RET-325: no task list
     assert d.count(MARKER) == 1
 
 
@@ -660,7 +657,7 @@ def test_plan_resync_replaces_only_plan_part(pin_ctx, ws, plan):
     (doc,) = plan_docs(ws)
     assert "build it" in doc["content"] and doc["content"] == doc_content(plan)
     d = ws.issue(SELF)["description"]
-    assert d == f"{new_spec}\n\n{expected_part(plan, doc, out['tasks'], 'A new plan summary.')}"
+    assert d == f"{new_spec}\n\n{expected_part(plan, doc, 'A new plan summary.')}"
     assert d.count(MARKER) == 1 and SUMMARY not in d
     kinds = [c[0] for c in ws.writes()[n:]]
     assert kinds == ["document_update", "issue_update"]  # no task ticket changed
@@ -671,13 +668,34 @@ def test_plan_resync_unchanged_no_writes(pin_ctx, ws, plan):
     ws.issue(SELF)["description"] = SPEC_DESC
     first = sync_plan(plan)
     assert first["ok"] is True and first["file_changed"] is True
-    assert "\n* T1 · Alpha — " in ws.issue(SELF)["description"]  # stored normalized
+    assert "\n\n**Plan:** [" in ws.issue(SELF)["description"]
     n = len(ws.writes())
     out = sync_plan(plan)  # over the written-back file
     assert out["ok"] is True and out["document_skipped"] is True
     assert out["document_created"] is False and out["comment_migrated"] is False
     assert out["file_changed"] is False
     assert ws.writes()[n:] == []  # no document, issue or comment write
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_plan_resync_drops_old_task_list(pin_ctx, ws, plan, normalize):
+    """RET-325: a description written before the change (task list after the source line)
+    loses the list on the next sync; the brief and the spec part are kept, and a second
+    identical sync writes nothing."""
+    ws.normalize = normalize
+    ws.issue(SELF)["description"] = f"{SPEC_DESC}\n\n{OLD_PLAN_PART}"
+    out = sync_plan(plan)
+    assert out["ok"] is True, out
+    (doc,) = plan_docs(ws)
+    d = ws.issue(SELF)["description"]
+    new = f"{SPEC_DESC}\n\n{expected_part(plan, doc)}"
+    assert sync.same_description(d, new)
+    assert d == (normalize_markdown(new) if normalize else new)
+    assert "**Tasks:**" not in d and "RET-5" not in d and "The old plan summary." not in d
+    assert d.count(MARKER) == 1 and d.startswith(SPEC_DESC.split("\n---")[0])
+    n = len(ws.writes())
+    again = sync_plan(plan)
+    assert again["ok"] is True and ws.writes()[n:] == []
 
 
 def test_no_plan_comment_created(pin_ctx, ws, plan):
@@ -715,13 +733,13 @@ def test_plan_without_spec_part_appends_under_brief(pin_ctx, ws, plan):
     out = sync_plan(plan)
     (doc,) = plan_docs(ws)
     assert ws.issue(SELF)["description"] == (
-        f"{brief.rstrip()}\n\n{expected_part(plan, doc, out['tasks'])}")
+        f"{brief.rstrip()}\n\n{expected_part(plan, doc)}")
 
 
 def test_plan_on_empty_description_is_the_part(pin_ctx, ws, plan):
     out = sync_plan(plan)
     (doc,) = plan_docs(ws)
-    assert ws.issue(SELF)["description"] == expected_part(plan, doc, out["tasks"])
+    assert ws.issue(SELF)["description"] == expected_part(plan, doc)
     n = len(ws.writes())
     sync_plan(plan)
     assert ws.writes()[n:] == []
@@ -750,20 +768,22 @@ def test_human_and_spec_docs_are_not_the_plan_doc(pin_ctx, ws, plan):
     assert ws.documents[spec]["content"] == "spec"
 
 
-def test_description_cut_to_fit_tasks_first(pin_ctx, ws, tmp_path):
+def test_description_cut_to_fit_cuts_the_summary(pin_ctx, ws, tmp_path):
     f = tmp_path / "plan.md"
     tasks = "".join(f"### Task {n}: Task number {n}\n\nDo {n}.\n\n" for n in range(1, 61))
     f.write_text(f"# Big\n\nLinear: RET-1\n\n{tasks}", encoding="utf-8")
     brief = "b" * (SPEC_INLINE_MAX - 2_000)
     ws.issue(SELF)["description"] = brief
-    out = sync_plan(f)
+    summary = "word " * 1_000  # 5,000 units: only part of it fits beside the brief
+    out = sync_plan(f, summary=summary)
     assert out["ok"] is True and len(out["tasks"]) == 60
     d = ws.issue(SELF)["description"]
     assert sync.utf16_len(d) <= SPEC_INLINE_MAX and d.startswith(brief + "\n\n---\n")
-    assert SUMMARY in d and "- T1 · Task number 1 — " in d and "- T60 · " not in d
-    assert d.endswith("more tasks in the plan document")
+    assert sync.TRUNCATED in d and summary.strip() not in d and "Task number" not in d
+    (doc,) = plan_docs(ws)
+    assert d.endswith(sync.source_line("Plan", "Plan: Big", doc["url"], sync.source_info(f)))
     n = len(ws.writes())
-    sync_plan(f)
+    sync_plan(f, summary=summary)
     assert ws.writes()[n:] == []  # stable
 
 
@@ -859,8 +879,6 @@ def test_order_uses_sub_issue_sort_order(pin_ctx, ws, plan):
     updates = [c[1] for c in ws.writes()[n:] if c[0] == "issue_update" and c[1][0] != SELF]
     assert all(set(inp) == {"subIssueSortOrder"} for _, inp in updates)
     assert len(updates) == 3 and out["created"] == []
-    d = ws.issue(SELF)["description"]  # the task list follows the new order too
-    assert d.index(f"— {first[3]}") < d.index(f"— {first[1]}") < d.index(f"— {first[2]}")
     raw = asyncio.run(ws.issue_get(SELF))["children"]  # Linear's own order is arbitrary
     assert sorted(raw, key=LinearClient._child_order)[0]["identifier"] == first[3]
 

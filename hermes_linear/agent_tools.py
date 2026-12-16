@@ -1390,7 +1390,7 @@ async def _sync_plan(ctx: ToolContext, a: dict) -> dict:
         before = sync.split_plan_part(current)[0].rstrip()
         lead = f"{before}\n\n" if before else ""
         source = sync.source_line("Plan", a["title"], doc["document_url"] or "", info)
-        part = sync.fit_plan_part(a["summary"], source, tasks, mapping,
+        part = sync.fit_plan_part(a["summary"], source,
                                   sync.SPEC_INLINE_MAX - sync.utf16_len(lead))
         new = lead + part
         if not sync.same_description(current, new):
@@ -1783,9 +1783,9 @@ TOOL_SCHEMAS: dict[str, dict] = {
                         "document is never touched; an unchanged file is not rewritten; "
                         "over 250,000 chars it is cut with a link, inline: false). The "
                         "ticket description keeps everything above its plan part (the brief "
-                        "and the spec part) and gets, after a '---' bar, your summary, "
-                        "a link line to the document and the source, and the task list "
-                        "'T<n> · <name> — <ID>' (cut to fit, task lines first). An old plan "
+                        "and the spec part) and gets, after a '---' bar, your summary "
+                        "(cut to fit) and a link line to the document and the source; no "
+                        "task list (an older plan part's list is dropped). An old plan "
                         "comment is edited once to 'Plan moved to <document link>' "
                         "(comment_migrated: true); no plan comment is posted. Two app "
                         "documents with the prefix -> AMBIGUOUS with their ids, nothing "
