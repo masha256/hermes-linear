@@ -79,7 +79,9 @@ CREATE TABLE IF NOT EXISTS pending_context (
     actor       TEXT NOT NULL,
     at          TEXT NOT NULL,
     project     TEXT,
-    consumed_by TEXT
+    consumed_by TEXT,
+    document    TEXT,
+    ref         TEXT
 );
 CREATE INDEX IF NOT EXISTS pending_issue ON pending_context(issue_id, consumed_by, id);
 
@@ -217,6 +219,9 @@ _CONTROL_COLUMNS = (
     ("authority", "TEXT"),  # JSON: an approval's asking-time authority (who may answer)
 )
 
+# Columns added to ``pending_context`` after release; migrated in ``Store.__init__``.
+_CONTEXT_COLUMNS = (("document", "TEXT"), ("ref", "TEXT"))
+
 
 # ------------------------------------------------------------------ rows
 
@@ -341,6 +346,10 @@ class Store:
             for col, ddl in _REQUEST_COLUMNS:  # pre-armed_at databases
                 if col not in req_cols:
                     conn.execute(f"ALTER TABLE approval_requests ADD COLUMN {col} {ddl}")
+            ctx_cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_context)")}
+            for col, ddl in _CONTEXT_COLUMNS:  # pre-document databases
+                if col not in ctx_cols:
+                    conn.execute(f"ALTER TABLE pending_context ADD COLUMN {col} {ddl}")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version < 2:
                 _migrate_sessions_v2(conn)
@@ -630,8 +639,9 @@ class Store:
         def go() -> None:
             self.conn.executemany(
                 "INSERT INTO pending_context (issue_id, kind, field, old, new, actor, at, "
-                "project) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                [(i.issue_id, i.kind, i.field, i.old, i.new, i.actor, i.at, i.project)
+                "project, document, ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(i.issue_id, i.kind, i.field, i.old, i.new, i.actor, i.at, i.project,
+                  i.document, i.ref)
                  for i in items],
             )
             for issue_id in {i.issue_id for i in items}:
@@ -687,7 +697,7 @@ class Store:
     def pending_context(self, issue_id: str) -> list[ContextItem]:
         with self._lock:
             rows = self._all(
-                "SELECT issue_id, kind, field, old, new, actor, at, project "
+                "SELECT issue_id, kind, field, old, new, actor, at, project, document, ref "
                 "FROM pending_context WHERE issue_id = ? AND consumed_by IS NULL ORDER BY id",
                 (issue_id,),
             )
@@ -709,7 +719,7 @@ class Store:
         """
         with self._lock:
             rows = self._all(
-                "SELECT id, issue_id, kind, field, old, new, actor, at, project "
+                "SELECT id, issue_id, kind, field, old, new, actor, at, project, document, ref "
                 "FROM pending_context WHERE issue_id = ? AND consumed_by IS NULL ORDER BY id",
                 (issue_id,),
             )
@@ -1024,6 +1034,14 @@ class Store:
             "SELECT document_id FROM created_documents WHERE owner_issue_id = ?",
             (owner_issue_id,))
         return {r["document_id"] for r in rows}
+
+    def document_owner(self, document_id: str) -> str | None:
+        """The session ticket the agent tools created ``document_id`` from, if any."""
+        with self._lock:
+            r = self._one(
+                "SELECT owner_issue_id FROM created_documents WHERE document_id = ?",
+                (document_id,))
+        return r["owner_issue_id"] if r else None
 
     def cache_state(self, state_id: str, name: str) -> None:
         self._write(lambda: self.conn.execute(

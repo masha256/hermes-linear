@@ -260,7 +260,7 @@ def test_decision_models_frozen_with_fields():
         "user_id", "user_name", "text", "first_turn", "ack",
     ]
     assert [f.name for f in dataclasses.fields(ContextItem)] == [
-        "issue_id", "kind", "field", "old", "new", "actor", "at", "project",
+        "issue_id", "kind", "field", "old", "new", "actor", "at", "project", "document", "ref",
     ]
     # Decision alias covers every decision type.
     args = set(getattr(Decision, "__args__", ()))

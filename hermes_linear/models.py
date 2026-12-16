@@ -25,6 +25,8 @@ class ContextItem:
     actor: str
     at: str
     project: str | None = None
+    document: str | None = None  # kind="document": the document's title
+    ref: str | None = None       # kind="document" comments: "<comment id> on <slug id>"
 
 
 # ---------------------------------------------------------------- decisions

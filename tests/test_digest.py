@@ -141,3 +141,98 @@ def test_single_line_over_cap_truncated():
     assert len(out) <= 120
     assert out.startswith("Since your last turn:\n- Link: uuu")
     assert out.endswith("…")
+
+
+# ------------------------------------------------- document items (RET-341)
+
+
+def _doc(field, old=None, new=None, *, document="Spec: X", ref=None, actor="Mike",
+         issue_id="ISS-1"):
+    return ContextItem(issue_id=issue_id, kind="document", field=field, old=old, new=new,
+                       actor=actor, at="2026-12-16T10:00:00Z", document=document, ref=ref)
+
+
+def _line(item):
+    return fold([item]).splitlines()[1]
+
+
+def test_document_comment_with_quote():
+    item = _doc("comment", "the para", "why?", ref="c1 on abc123")
+    assert _line(item) == (
+        '- [Document "Spec: X"] Comment on "the para": "why?" (Mike; reply_to c1 on abc123)')
+
+
+def test_document_comment_without_quote():
+    item = _doc("comment", None, "why?", ref="c1 on abc123")
+    assert _line(item) == '- [Document "Spec: X"] Comment: "why?" (Mike; reply_to c1 on abc123)'
+
+
+def test_document_reply():
+    item = _doc("reply", None, "agreed", ref="c2 on abc123")
+    assert _line(item) == '- [Document "Spec: X"] Reply: "agreed" (Mike; reply_to c2 on abc123)'
+
+
+def test_document_mention():
+    item = _doc("mention", "the para", "@hermes look", ref="c3 on abc123")
+    assert _line(item) == (
+        '- [Document "Spec: X"] @mention on "the para": "@hermes look" '
+        "(Mike; reply_to c3 on abc123)")
+
+
+def test_document_mention_without_quote():
+    item = _doc("mention", None, "@hermes look", ref="c3 on abc123")
+    assert _line(item) == (
+        '- [Document "Spec: X"] @mention: "@hermes look" (Mike; reply_to c3 on abc123)')
+
+
+def test_document_edited():
+    assert _line(_doc("edited")) == '- [Document "Spec: X"] Edited (Mike)'
+
+
+def test_document_title():
+    assert _line(_doc("title", "A", "B", document="B")) == '- [Document "B"] Title: A → B (Mike)'
+
+
+def test_document_new():
+    assert _line(_doc("new", None, "Spec: X")) == '- [Document "Spec: X"] New document (Mike)'
+
+
+def test_document_deleted():
+    assert _line(_doc("deleted")) == '- [Document "Spec: X"] Deleted (Mike)'
+
+
+def test_document_title_and_quotes_flattened_and_capped():
+    item = _doc("comment", "a\nb", "x" * 500, document="Two\nlines", ref="c1 on s")
+    line = _line(item)
+    assert line.startswith('- [Document "Two lines"] Comment on "a b": "' + "x" * 199 + '…"')
+
+
+def test_document_edits_collapse_per_document():
+    items = [
+        _doc("edited", actor="Ann"),
+        _doc("edited", document="Other", actor="Bob"),
+        _doc("edited", actor="Cy"),
+        _doc("edited", actor="Mike"),
+    ]
+    assert fold(items) == (
+        "Since your last turn:\n"
+        '- [Document "Other"] Edited (Bob)\n'
+        '- [Document "Spec: X"] Edited (Mike)'
+    )
+
+
+def test_document_title_changes_collapse_earliest_old_latest_new():
+    items = [_doc("title", "A", "B", document="B"), _doc("title", "B", "C", document="B")]
+    assert fold(items).splitlines()[1:] == ['- [Document "B"] Title: A → C (Mike)']
+
+
+def test_document_comments_never_collapse():
+    items = [
+        _doc("comment", None, "one", ref="c1 on s"),
+        _doc("comment", None, "two", ref="c2 on s"),
+        _doc("reply", None, "three", ref="c3 on s"),
+        _doc("reply", None, "four", ref="c4 on s"),
+        _doc("mention", None, "five", ref="c5 on s"),
+        _doc("mention", None, "six", ref="c6 on s"),
+    ]
+    assert len(fold(items).splitlines()) == 7
