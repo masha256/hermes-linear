@@ -569,7 +569,7 @@ def test_mode_allow_approves_project_target(pin_ctx, ws, adapter):
 CHAT_REFUSAL = {"ok": False, "error": "NOT_LINEAR_SESSION",
                 "message": "This Linear chat has no ticket; this tool works only in a "
                            "ticket's session."}
-LINEAR_FIRST_LINE = "Approve `{}` outside this session's tickets?"
+CHAT_FIRST_LINE = "Approve `{}` from this Linear chat?"
 
 
 def _owned(adapter, table):
@@ -586,7 +586,7 @@ def test_chat_comment_asks(pin_ctx, ws, adapter):
                            tool="linear_comment", targets=name)}
         req = adapter._store.request("sk", digest("linear_comment", args))
         assert req.targets == [target]
-        assert req.message.splitlines()[0] == LINEAR_FIRST_LINE.format("linear_comment")
+        assert req.message.splitlines()[0] == CHAT_FIRST_LINE.format("linear_comment")
     assert ws.writes() == [] and _requests(adapter) == 2
 
 
@@ -618,7 +618,7 @@ def test_chat_create_no_parent_uses_defaults(pin_ctx, ws, adapter):
         tool="linear_issue_create", targets="destination RET / Hermes")
     req = adapter._store.request("sk", digest("linear_issue_create", args))
     assert req.targets == [f"destination:{TEAM}/{PROJECT['id']}"]
-    assert req.message.splitlines()[0] == LINEAR_FIRST_LINE.format("linear_issue_create")
+    assert req.message.splitlines()[0] == CHAT_FIRST_LINE.format("linear_issue_create")
     assert ws.writes() == [] and _calls_named(ws, "issue_get") == []  # no session ticket
     adapter._store.arm_request("sk", req.digest)
     done = linear_issue_create(dict(args))
@@ -676,7 +676,7 @@ def test_chat_rule_key_is_linear(pin_ctx, ws, adapter, monkeypatch):
     assert directive["rule_key"] == tool_approval.rule_key("linear_comment", dg) == (
         f"linear_comment:{dg}")
     assert ":outside:" not in directive["rule_key"]
-    assert directive["message"].splitlines()[0] == LINEAR_FIRST_LINE.format("linear_comment")
+    assert directive["message"].splitlines()[0] == CHAT_FIRST_LINE.format("linear_comment")
 
 
 def test_chat_ticket_only_tools_refuse(pin_ctx, ws, adapter, tmp_path):

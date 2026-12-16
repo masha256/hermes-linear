@@ -282,7 +282,9 @@ def _resolve(session_id: str | None) -> ToolContext:
             if hit is not None:
                 issue, raw = hit
                 # A chat turn (RET-309 Ruling R1): no session issue, still Linear.
-                return ctx(ad, issue, chat=raw.startswith(router.CHAT_PREFIX))
+                if raw.startswith(router.CHAT_PREFIX):
+                    return ctx(ad, None, chat=True)
+                return ctx(ad, issue)
     return ctx(fallback, None)
 
 
@@ -590,7 +592,7 @@ def _gated(tool: str, args: dict, ctx: ToolContext,
         return _err("OUT_OF_SCOPE")
     store.put_request(ctx.session_key, dg, tool, [t["id"] for t in targets],
                       tool_approval.approval_message(tool, targets, args, dg,
-                                                     outside=ctx.outside))
+                                                     outside=ctx.outside, chat=ctx.chat))
     names = ", ".join(_target_name(t) for t in targets)
     text = tool_approval.REQUIRED_TEXT_OUTSIDE if ctx.outside else tool_approval.REQUIRED_TEXT
     return {"ok": False, "error": "APPROVAL_REQUIRED",

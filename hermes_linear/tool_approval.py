@@ -184,16 +184,22 @@ def _one_line(value: object) -> str:
 
 
 def approval_message(tool: str, targets: list[dict], args: dict, digest: str,
-                     outside: bool = False) -> str:
+                     outside: bool = False, chat: bool = False) -> str:
     """Human-facing approval description; its last line carries the digest.
 
     An issue target is ``- RET-n "title"``; a team, project or document target (one with
     ``kind``) is ``- project "<name>"`` / ``- team "<key>"`` / ``- document "<title>"``, its
     name in ``identifier``.
     ``outside``: the call comes from a non-Linear session (RET-148), so the first line says
-    so instead of naming the session's tickets."""
-    lines = [f"Approve `{tool}` from outside a Linear session?" if outside
-             else f"Approve `{tool}` outside this session's tickets?"]
+    so instead of naming the session's tickets. ``chat``: the call comes from a Linear chat
+    with no ticket (RET-309), so the first line names the chat."""
+    if outside:
+        first = f"Approve `{tool}` from outside a Linear session?"
+    elif chat:
+        first = f"Approve `{tool}` from this Linear chat?"
+    else:
+        first = f"Approve `{tool}` outside this session's tickets?"
+    lines = [first]
     for target in targets:
         identifier = _one_line(target.get("identifier", ""))
         if target.get("kind"):
