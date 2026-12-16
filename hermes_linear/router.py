@@ -36,6 +36,7 @@ from .models import (
     AwaitDelegation,
     ContextItem,
     Decision,
+    DocReply,
     Fatal,
     Ignore,
     Interrupt,
@@ -68,6 +69,9 @@ class RouterContext:
     # RET-107: ``(issue_id, payload title or None) -> parent identifier`` when the issue is
     # an app-managed ``T<n> · <name>`` task child of a delegated ticket, else None.
     task_parent: Callable[[str, str | None], Awaitable[str | None]] | None = None
+    # RET-343: ``comment id -> {id, title, url, slug_id, content_id, issue_id, identifier}``
+    # for a document comment whose payload does not carry its document, or None if unknown.
+    document_of: Callable[[str], Awaitable[dict | None]] | None = None
 
 
 def task_ticket_text(parent: str) -> str:
@@ -672,6 +676,8 @@ async def _comment(event: dict, ctx: RouterContext) -> list[Decision]:
     data = _d(event.get("data"))
     issue_id = data.get("issueId") or _d(data.get("issue")).get("id")
     comment_id = data.get("id")
+    if not issue_id and comment_id and data.get("documentContentId"):
+        return await _document_comment(event, ctx)
     if not issue_id or not comment_id:
         return [Ignore("comment not on an issue")]
     body = data.get("body") or ""
@@ -689,7 +695,6 @@ async def _comment(event: dict, ctx: RouterContext) -> list[Decision]:
         # Review Focus 2: already delivered as the session's `prompted`.
         return [Ignore("session thread")]
 
-    user = _d(data.get("user"))
     bot = _explicit_bot(event)
     actor_id = _human_actor_id(event)
     if not bot and not (actor_id and await ctx.allowed(actor_id)):
@@ -697,12 +702,135 @@ async def _comment(event: dict, ctx: RouterContext) -> list[Decision]:
     # RET-108 (§7.4): only the agent's own threads drive it. A plain comment, top-level
     # or a reply outside a session thread, is context for the next turn; an explicit
     # @mention reaches the agent through Linear's own mention session (§6.2 (3)).
-    bot_name = _d(data.get("botActor")).get("name") if isinstance(data.get("botActor"), dict) else None
     return [AddContext((ContextItem(
         issue_id=issue_id, kind="comment", field="reply" if parent_id else "comment",
-        old=None, new=_snippet(body),
-        actor=user.get("name") or bot_name or _actor_name(event), at=_at(event),
+        old=None, new=_snippet(body), actor=_comment_author(event), at=_at(event),
     ),))]
+
+
+def _comment_author(event: dict) -> str:
+    """A comment's author name: the user, else the bot actor, else the event actor."""
+    data = _d(event.get("data"))
+    bot_name = _d(data.get("botActor")).get("name")
+    return _d(data.get("user")).get("name") or bot_name or _actor_name(event)
+
+
+# ------------------------------------------------------- Document comment
+
+# RET-310 §8: payload shapes logged in full once per process ("first payload" logging).
+_PAYLOADS_LOGGED: set[str] = set()
+
+
+def _log_document_event(shape: str, event: dict, doc_id: str | None,
+                        targets: list[str]) -> None:
+    """The first ``shape`` event per process in full (capped), later ones as one line."""
+    if shape not in _PAYLOADS_LOGGED:
+        _PAYLOADS_LOGGED.add(shape)
+        log.info("linear: first %s event; document %s, targets %s; payload=%s",
+                 shape.replace("_", " "), doc_id, targets,
+                 json.dumps(event, default=str)[:PAYLOAD_LOG_CAP])
+        return
+    log.info("linear: %s on document %s (%s); targets %s",
+             shape.replace("_", " "), doc_id, event.get("action"), targets)
+
+
+def document_targets(store: Store, doc_id: str, issue_id: str | None) -> list[str]:
+    """R1 (spec §3): the document's issue, then the ticket recorded as its creator
+    (``created_documents``), each only if delegated; de-duplicated, in that order."""
+    out: list[str] = []
+    for cand in (issue_id, store.document_owner(doc_id)):
+        if not cand or cand in out:
+            continue
+        ticket = store.ticket(cand)
+        if ticket is not None and ticket.mode == "delegated":
+            out.append(cand)
+    return out
+
+
+def _payload_document(data: dict) -> dict | None:
+    """Ruling R1: the payload's ``documentContent.document``, only with ``id``, ``title``,
+    ``slugId`` and an ``issue`` / ``issueId`` key (null allowed); else None (look it up)."""
+    content = _d(data.get("documentContent"))
+    doc = _d(content.get("document"))
+    if not (doc.get("id") and doc.get("title") and doc.get("slugId")):
+        return None
+    if "issue" not in doc and "issueId" not in doc:
+        return None
+    issue = _d(doc.get("issue"))
+    return {"id": doc["id"], "title": doc["title"], "url": doc.get("url"),
+            "slug_id": doc["slugId"], "content_id": content.get("id"),
+            "issue_id": issue.get("id") or doc.get("issueId"),
+            "identifier": issue.get("identifier")}
+
+
+async def _comment_document(data: dict, ctx: RouterContext) -> dict | None:
+    """The comment's document (spec §1.1): from the payload, else ``ctx.document_of``.
+    A lookup failure is an unknown document (Review Focus 1)."""
+    doc = _payload_document(data)
+    if doc is not None or ctx.document_of is None:
+        return doc
+    try:
+        doc = await ctx.document_of(data["id"])
+    except Exception as exc:  # noqa: BLE001 - never echo exception text
+        log.warning("linear: document lookup for comment %s failed: %s",
+                    data["id"], type(exc).__name__)
+        return None
+    return doc if isinstance(doc, dict) and doc.get("id") else None
+
+
+def document_ack_text(identifiers: list[str]) -> str:
+    """The mention ack (M-A): who picks the comment up, or how to reach the agent."""
+    if not identifiers:
+        return "I work from tickets: delegate one to me or @mention me on an issue."
+    verb = "picks" if len(identifiers) == 1 else "pick"
+    return f"Noted. {', '.join(identifiers)} {verb} this up on its next turn."
+
+
+async def _document_comment(event: dict, ctx: RouterContext) -> list[Decision]:
+    """Spec §1: a comment in a document thread is digest context for the R1 targets; a
+    mention from an allowed human also gets one fixed reply in its thread (M-A)."""
+    store = ctx.store
+    data = _d(event.get("data"))
+    comment_id = data["id"]
+    doc = await _comment_document(data, ctx)
+    targets = document_targets(store, doc["id"], doc.get("issue_id")) if doc else []
+    _log_document_event("document_comment", event, doc["id"] if doc else None, targets)
+    if doc is None:
+        return [Ignore("document comment: document unknown")]
+
+    bot = _explicit_bot(event)
+    actor_id = _human_actor_id(event)
+    if not bot and not (actor_id and await ctx.allowed(actor_id)):
+        return [Ignore("denied actor")]
+
+    body = data.get("body") or ""
+    parent_id = data.get("parentId") or _d(data.get("parent")).get("id")
+    mention = _mentions_app(body, ctx)
+    field = "mention" if mention else "reply" if parent_id else "comment"
+    quoted = data.get("quotedText")
+    ref = f"{comment_id} on {doc.get('slug_id') or doc['id']}"
+    out: list[Decision] = []
+    if targets:
+        actor, at = _comment_author(event), _at(event)
+        out.append(AddContext(tuple(
+            ContextItem(issue_id=t, kind="document", field=field,
+                        old=_snippet(quoted) if quoted else None, new=_snippet(body),
+                        actor=actor, at=at, document=doc.get("title") or "", ref=ref)
+            for t in targets
+        )))
+    else:
+        out.append(Ignore("document not routed"))
+    content_id = data.get("documentContentId") or doc.get("content_id")
+    if mention and not bot and content_id:
+        idents = []
+        for t in targets:
+            ticket = store.ticket(t)
+            ident = ticket.identifier if ticket is not None else None
+            if not ident and t == doc.get("issue_id"):
+                ident = doc.get("identifier")
+            idents.append(ident or t)
+        out.append(DocReply(content_id, parent_id or comment_id, document_ack_text(idents)))
+    return out
 
 
 # ------------------------------------------------------------ Attachment
@@ -830,4 +958,5 @@ _HANDLERS: dict[str, _Handler] = {
     "PermissionChange": _log_only,
 }
 
-__all__ = ["ACK_TEXT", "RouterContext", "message_id", "route", "ticket_chat_id", "turn_header"]
+__all__ = ["ACK_TEXT", "RouterContext", "document_targets", "message_id", "route",
+           "ticket_chat_id", "turn_header"]

@@ -12,12 +12,13 @@ from hermes_linear.models import (
     AddContext,
     AwaitDelegation,
     ContextItem,
+    DocReply,
     Fatal,
     Ignore,
     LinkPR,
     SetMode,
 )
-from hermes_linear.router import RouterContext, route
+from hermes_linear.router import RouterContext, document_targets, route
 from hermes_linear.store import Store
 
 APP = "00000000-0000-4000-8000-000000000001"
@@ -531,3 +532,261 @@ async def test_notifications_ignored(ctx):
     for t in ("AppUserNotification", "PermissionChange"):
         out = await route({"type": t, "action": "create", "data": {}}, ctx)
         assert len(out) == 1 and isinstance(out[0], Ignore)
+
+
+# ------------------------------------------------- document comments (RET-343)
+
+DOC_ID = "4d3986b1-fc0b-42a9-99d7-bc5a7db39ede"
+CONTENT_ID = "e99e5230-53b2-46b6-b2ed-7f218b77996a"
+DOC_COMMENT = "af26788f-0000-4000-8000-000000000001"
+DOC_REPLY = "123f37b1-0000-4000-8000-000000000002"
+DOC_SLUG = "5f3e2a1b9c8d"
+DOC_TITLE = "Probe doc on an issue"
+DOC_ISSUE = "00000000-0000-4000-8000-0000000000d1"  # RET-1: the document's issue
+OWNER = "00000000-0000-4000-8000-0000000000d2"      # RET-2: created it (created_documents)
+QUOTED = "the selected text"
+MENTION_BODY = f"@{HANDLE} `what do you think?`"
+DOC = {"id": DOC_ID, "title": DOC_TITLE, "url": f"https://linear.app/x/document/{DOC_SLUG}",
+       "slug_id": DOC_SLUG, "content_id": CONTENT_ID, "issue_id": DOC_ISSUE,
+       "identifier": "RET-1"}
+ONE = "Noted. RET-1 picks this up on its next turn."
+NONE_TEXT = "I work from tickets: delegate one to me or @mention me on an issue."
+
+
+class _Docs:
+    """A ``RouterContext.document_of`` stand-in: records the comment ids it is asked for."""
+
+    def __init__(self, doc=DOC, exc=None):
+        self.doc, self.exc, self.calls = doc, exc, []
+
+    async def __call__(self, comment_id):
+        self.calls.append(comment_id)
+        if self.exc is not None:
+            raise self.exc
+        return copy.deepcopy(self.doc)
+
+
+def _doc_comment(body=MENTION_BODY, *, cid=DOC_COMMENT, quoted=QUOTED, parent=None):
+    """A document comment as spec §Facts measured it: no issue, ``documentContentId`` set."""
+    ev = copy.deepcopy(REPLY)
+    ev["url"] = f"https://linear.app/example-workspace/document/probe-{DOC_SLUG}#comment-{cid[:8]}"
+    data = ev["data"]
+    data.pop("issue")
+    data.update({"id": cid, "body": body, "issueId": None, "parentId": parent,
+                 "quotedText": quoted, "documentContentId": CONTENT_ID})
+    return ev
+
+
+def _embed(ev, issue=DOC_ISSUE):
+    ev["data"]["documentContent"] = {"id": CONTENT_ID, "document": {
+        "id": DOC_ID, "title": DOC_TITLE, "slugId": DOC_SLUG,
+        "issue": {"id": issue, "identifier": "RET-1"} if issue else None}}
+    return ev
+
+
+def _doc_ctx(store, docs=None, allowed=_yes):
+    return RouterContext(store=store, app_user_id=APP, allowed=allowed,
+                         app_user_handle=HANDLE, document_of=docs or _Docs())
+
+
+def _tickets(store, *, issue=True, owner=False, record=True):
+    store.upsert_ticket(DOC_ISSUE, identifier="RET-1")
+    store.upsert_ticket(OWNER, identifier="RET-2")
+    if issue:
+        store.set_mode(DOC_ISSUE, "delegated", 1)
+    if owner:
+        store.set_mode(OWNER, "delegated", 1)
+    if record:
+        store.record_document(OWNER, DOC_ID)
+
+
+def _doc_items(out):
+    adds = [d for d in out if isinstance(d, AddContext)]
+    assert len(adds) == 1, out
+    return adds[0].items
+
+
+def _doc_replies(out):
+    return [d for d in out if isinstance(d, DocReply)]
+
+
+async def test_document_targets_r1(store):
+    _tickets(store, issue=True, owner=True)
+    assert document_targets(store, DOC_ID, DOC_ISSUE) == [DOC_ISSUE, OWNER]
+    assert document_targets(store, DOC_ID, None) == [OWNER]
+    assert document_targets(store, "other-doc", DOC_ISSUE) == [DOC_ISSUE]
+    store.set_mode(OWNER, "untouched", 1)
+    assert document_targets(store, DOC_ID, DOC_ISSUE) == [DOC_ISSUE]
+    store.set_mode(DOC_ISSUE, "mention", 1)
+    assert document_targets(store, DOC_ID, DOC_ISSUE) == []
+    assert document_targets(store, DOC_ID, "unknown-issue") == []
+    # the owner is the document's issue: one target
+    store.set_mode(OWNER, "delegated", 1)
+    assert document_targets(store, DOC_ID, OWNER) == [OWNER]
+
+
+@pytest.mark.parametrize("issue,owner,record,expected", [
+    (True, False, True, [DOC_ISSUE]),          # doc on a delegated ticket
+    (False, True, True, [OWNER]),              # recorded owner only
+    (True, True, True, [DOC_ISSUE, OWNER]),    # both different: R1 order
+    (True, False, False, [DOC_ISSUE]),         # no owner recorded
+])
+async def test_document_comment_targets(store, issue, owner, record, expected):
+    _tickets(store, issue=issue, owner=owner, record=record)
+    out = await route(_doc_comment("plain words"), _doc_ctx(store))
+    assert [i.issue_id for i in _doc_items(out)] == expected
+    assert _doc_replies(out) == []
+
+
+async def test_document_comment_owner_is_the_issue_once(store):
+    _tickets(store, issue=True, record=False)
+    store.record_document(DOC_ISSUE, DOC_ID)
+    out = await route(_doc_comment("plain words"), _doc_ctx(store))
+    assert [i.issue_id for i in _doc_items(out)] == [DOC_ISSUE]
+
+
+async def test_document_comment_not_routed(store):
+    _tickets(store, issue=False, owner=False)
+    out = await route(_doc_comment("plain words"), _doc_ctx(store))
+    assert out == [Ignore("document not routed")]
+    assert store.pending_context(DOC_ISSUE) == [] and store.pending_context(OWNER) == []
+
+
+async def test_document_comment_item_fields(store):
+    _tickets(store)
+    ev = _doc_comment("plain words")
+    (item,) = _doc_items(await route(ev, _doc_ctx(store)))
+    assert item == ContextItem(
+        issue_id=DOC_ISSUE, kind="document", field="comment", old=QUOTED, new="plain words",
+        actor="Test User", at=ev["createdAt"], document=DOC_TITLE,
+        ref=f"{DOC_COMMENT} on {DOC_SLUG}")
+
+
+async def test_document_comment_fields_reply_and_mention(store):
+    _tickets(store)
+    ctx = _doc_ctx(store)
+    (item,) = _doc_items(await route(
+        _doc_comment("a reply", cid=DOC_REPLY, quoted=None, parent=DOC_COMMENT), ctx))
+    assert (item.field, item.old, item.new) == ("reply", None, "a reply")
+    assert item.ref == f"{DOC_REPLY} on {DOC_SLUG}"
+    (item,) = _doc_items(await route(_doc_comment(), ctx))
+    assert (item.field, item.old, item.new) == ("mention", QUOTED, MENTION_BODY)
+    # a mention in a reply is still a mention
+    (item,) = _doc_items(await route(
+        _doc_comment(MENTION_BODY, cid=DOC_REPLY, quoted=None, parent=DOC_COMMENT), ctx))
+    assert (item.field, item.old) == ("mention", None)
+
+
+async def test_document_comment_snippets_capped(store):
+    _tickets(store)
+    ev = _doc_comment("b" * (DESCRIPTION_SNIPPET + 50), quoted="q" * (DESCRIPTION_SNIPPET + 9))
+    (item,) = _doc_items(await route(ev, _doc_ctx(store)))
+    assert item.new == "b" * DESCRIPTION_SNIPPET and item.old == "q" * DESCRIPTION_SNIPPET
+
+
+async def test_document_from_payload_skips_lookup(store):
+    _tickets(store)
+    docs = _Docs(exc=AssertionError("must not be called"))
+    (item,) = _doc_items(await route(_embed(_doc_comment("x")), _doc_ctx(store, docs)))
+    assert docs.calls == []
+    assert (item.issue_id, item.document, item.ref) == (
+        DOC_ISSUE, DOC_TITLE, f"{DOC_COMMENT} on {DOC_SLUG}")
+    # a null issue on the embedded document is still the payload's document (R1)
+    store.set_mode(OWNER, "delegated", 1)
+    (item,) = _doc_items(await route(_embed(_doc_comment("x"), issue=None),
+                                     _doc_ctx(store, docs)))
+    assert docs.calls == [] and item.issue_id == OWNER
+
+
+@pytest.mark.parametrize("drop", ["id", "title", "slugId", "issue"])
+async def test_incomplete_embedded_document_uses_lookup(store, drop):
+    _tickets(store)
+    docs = _Docs()
+    ev = _embed(_doc_comment("x"))
+    ev["data"]["documentContent"]["document"].pop(drop)
+    (item,) = _doc_items(await route(ev, _doc_ctx(store, docs)))
+    assert docs.calls == [DOC_COMMENT] and item.document == DOC_TITLE
+
+
+async def test_document_from_lookup(store):
+    _tickets(store)
+    docs = _Docs()
+    (item,) = _doc_items(await route(_doc_comment("x"), _doc_ctx(store, docs)))
+    assert docs.calls == [DOC_COMMENT] and item.document == DOC_TITLE
+
+
+@pytest.mark.parametrize("docs", [_Docs(doc=None), _Docs(exc=RuntimeError("boom")), None])
+async def test_document_unknown(store, docs):
+    _tickets(store)
+    ctx = RouterContext(store=store, app_user_id=APP, allowed=_yes, app_user_handle=HANDLE,
+                        document_of=docs)
+    out = await route(_doc_comment(), ctx)
+    assert out == [Ignore("document comment: document unknown")]
+    assert store.pending_context(DOC_ISSUE) == []
+
+
+async def test_document_comment_echo(store):
+    _tickets(store)
+    ev = _doc_comment()
+    ev["data"]["userId"] = APP
+    ev["data"]["user"]["id"] = APP
+    ev["actor"]["id"] = APP
+    assert await route(ev, _doc_ctx(store)) == [Ignore("echo")]
+
+
+async def test_document_comment_denied_mention_no_ack(store):
+    _tickets(store)
+    out = await route(_doc_comment(), _doc_ctx(store, allowed=_no))
+    assert out == [Ignore("denied actor")]
+    assert store.pending_context(DOC_ISSUE) == []
+
+
+async def test_document_mention_ack_one_target(store):
+    _tickets(store)
+    out = await route(_doc_comment(), _doc_ctx(store))
+    assert _doc_replies(out) == [DocReply(CONTENT_ID, DOC_COMMENT, ONE)]
+    assert isinstance(out[0], AddContext)  # context first, then the ack
+
+
+async def test_document_mention_ack_in_reply_thread(store):
+    _tickets(store)
+    out = await route(_doc_comment(cid=DOC_REPLY, quoted=None, parent=DOC_COMMENT),
+                      _doc_ctx(store))
+    assert _doc_replies(out) == [DocReply(CONTENT_ID, DOC_COMMENT, ONE)]
+
+
+async def test_document_mention_ack_two_targets(store):
+    _tickets(store, issue=True, owner=True)
+    out = await route(_doc_comment(), _doc_ctx(store))
+    assert _doc_replies(out) == [DocReply(
+        CONTENT_ID, DOC_COMMENT, "Noted. RET-1, RET-2 pick this up on its next turn.")]
+
+
+async def test_document_mention_ack_identifier_falls_back_to_document(store):
+    store.upsert_ticket(DOC_ISSUE)  # no identifier known yet
+    store.set_mode(DOC_ISSUE, "delegated", 1)
+    out = await route(_doc_comment(), _doc_ctx(store))
+    assert _doc_replies(out) == [DocReply(CONTENT_ID, DOC_COMMENT, ONE)]
+
+
+async def test_document_mention_ack_no_target(store):
+    _tickets(store, issue=False)
+    out = await route(_doc_comment(), _doc_ctx(store))
+    assert out == [Ignore("document not routed"),
+                   DocReply(CONTENT_ID, DOC_COMMENT, NONE_TEXT)]
+
+
+async def test_document_comment_bot_is_context_without_ack(store):
+    _tickets(store)
+    ev = _doc_comment()
+    ev["actor"]["type"] = "integration"
+    out = await route(ev, _doc_ctx(store, allowed=_no))
+    assert [i.field for i in _doc_items(out)] == ["mention"]
+    assert _doc_replies(out) == []
+
+
+async def test_project_comment_still_not_on_an_issue(store):
+    ev = _doc_comment("plain words")
+    del ev["data"]["documentContentId"]
+    ev["data"]["projectUpdateId"] = "pu-1"
+    assert await route(ev, _doc_ctx(store)) == [Ignore("comment not on an issue")]

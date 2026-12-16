@@ -86,6 +86,8 @@ class FakeClient:
         self.context_delay = 0.0  # session_context hangs this long
         self.issue_briefs: dict[str, dict] = {}
         self.project_briefs: dict[str, dict] = {}
+        self.documents: dict[str, dict] = {}  # RET-343: comment_document by comment id
+        self.doc_reply_error: Exception | None = None  # comment_create_on_document raises
 
     async def session_context(self, sid):
         self.calls.append(("session_context", sid))
@@ -171,6 +173,18 @@ class FakeClient:
     async def move_to_first_started(self, issue_id, team_id):
         self.calls.append(("move_to_first_started", issue_id, team_id))
         return True
+
+    # RET-343: document comments.
+    async def comment_document(self, comment_id):
+        self.calls.append(("comment_document", comment_id))
+        doc = self.documents.get(comment_id)
+        return copy.deepcopy(doc) if doc is not None else None
+
+    async def comment_create_on_document(self, content_id, body, parent_id):
+        self.calls.append(("comment_create_on_document", content_id, body, parent_id))
+        if self.doc_reply_error is not None:
+            raise self.doc_reply_error
+        return "doc-reply-1"
 
     async def close(self):
         self.closed = True
@@ -1685,3 +1699,103 @@ async def test_first_context_read_logs_info(env, monkeypatch, caplog):
         await a._enqueue_turn(chat_turn(first_turn=False, activity_id="act-c2"), human=True)
         await a.wait_idle()
     assert not [r for r in caplog.records if "first context read" in r.getMessage()]
+
+
+# ------------------------------------------------- document comments (RET-343)
+
+DOC_ID = "4d3986b1-fc0b-42a9-99d7-bc5a7db39ede"
+DOC_CONTENT = "e99e5230-53b2-46b6-b2ed-7f218b77996a"
+DOC_COMMENT = "af26788f-0000-4000-8000-000000000001"
+DOC_SLUG = "5f3e2a1b9c8d"
+DOC_ACK = "Noted. RET-62 picks this up on its next turn."
+
+
+def doc_comment(body="@hermestest `what do you think?`", cid=DOC_COMMENT):
+    ev = copy.deepcopy(COMMENT_PLAIN)
+    data = ev["data"]
+    data.pop("issue", None)
+    data.update({"id": cid, "body": body, "issueId": None, "parentId": None,
+                 "quotedText": "the selected text", "documentContentId": DOC_CONTENT})
+    return ev
+
+
+@pytest.fixture
+def doc_env(env, monkeypatch):
+    from hermes_linear import router as router_mod
+    monkeypatch.setattr(router_mod, "_PAYLOADS_LOGGED", set())  # a fresh process
+    a, client, gw, store, order = env
+    store.upsert_ticket(D_ISSUE, identifier="RET-62")
+    store.set_mode(D_ISSUE, "delegated", 1)
+    doc = {"id": DOC_ID, "title": "Probe doc", "url": None, "slug_id": DOC_SLUG,
+           "content_id": DOC_CONTENT, "issue_id": D_ISSUE, "identifier": "RET-62"}
+    client.documents[DOC_COMMENT] = doc
+    client.documents["af26788f-second"] = doc
+    return env
+
+
+def doc_replies(client):
+    return [c[1:] for c in client.calls if c[0] == "comment_create_on_document"]
+
+
+async def test_document_mention_posts_ack_once(doc_env):
+    a, client, gw, store, order = doc_env
+    await deliver(a, doc_comment())
+    assert doc_replies(client) == [(DOC_CONTENT, DOC_ACK, DOC_COMMENT)]
+    (item,) = store.pending_context(D_ISSUE)
+    assert (item.kind, item.field, item.document) == ("document", "mention", "Probe doc")
+    assert gw.events == []  # no turn is started
+
+
+async def test_document_plain_comment_posts_no_ack(doc_env):
+    a, client, gw, store, order = doc_env
+    await deliver(a, doc_comment("plain words"))
+    assert doc_replies(client) == []
+    assert [i.field for i in store.pending_context(D_ISSUE)] == ["comment"]
+
+
+async def test_document_ack_failure_logged_nothing_else_breaks(doc_env, caplog):
+    from hermes_linear.linear_client import LinearError
+    a, client, gw, store, order = doc_env
+    client.doc_reply_error = LinearError("secret detail", code="INPUT_ERROR")
+    with caplog.at_level(logging.WARNING, logger="hermes_linear"):
+        await deliver(a, doc_comment())
+    warns = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warns) == 1 and "INPUT_ERROR" in warns[0].getMessage()
+    assert "secret detail" not in caplog.text
+    assert [i.field for i in store.pending_context(D_ISSUE)] == ["mention"]
+    # the worker goes on: the next event is still routed
+    client.doc_reply_error = None
+    await deliver(a, doc_comment(cid="af26788f-second"))
+    assert len(doc_replies(client)) == 2
+    assert len(store.pending_context(D_ISSUE)) == 2
+
+
+async def test_document_lookup_failure_is_unknown_document(doc_env, caplog):
+    a, client, gw, store, order = doc_env
+    client.documents.clear()
+
+    async def boom(comment_id):
+        raise RuntimeError("secret detail")
+
+    client.comment_document = boom
+    with caplog.at_level(logging.WARNING, logger="hermes_linear"):
+        await deliver(a, doc_comment())
+    assert doc_replies(client) == [] and store.pending_context(D_ISSUE) == []
+    assert "RuntimeError" in caplog.text and "secret detail" not in caplog.text
+
+
+async def test_first_document_comment_payload_logged_once(doc_env, caplog):
+    a, client, gw, store, order = doc_env
+    first = doc_comment("x" * 30_000)
+    second = doc_comment("plain", cid="af26788f-second")
+    with caplog.at_level(logging.INFO, logger="hermes_linear"):
+        await deliver(a, first, second)
+    full = [r for r in caplog.records if "payload=" in r.getMessage()]
+    assert len(full) == 1 and full[0].levelno == logging.INFO
+    payload = full[0].getMessage().split("payload=", 1)[1]
+    assert payload == json.dumps(first, default=str)[:20_000]
+    summary = [r for r in caplog.records if r.getMessage().startswith(
+        "linear: document comment on document")]
+    assert len(summary) == 1 and summary[0].levelno == logging.INFO
+    msg = summary[0].getMessage()
+    assert DOC_ID in msg and "create" in msg and D_ISSUE in msg
