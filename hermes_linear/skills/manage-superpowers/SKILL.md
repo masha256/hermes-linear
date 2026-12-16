@@ -97,8 +97,8 @@ choices and design-section approvals are selects. No visual companion (it can't 
 
 **Spec.** Header line `Linear: <session ticket ID>` (before the first `## ` heading). Commit, then
 `linear_sync_spec` (absolute path; `summary`, a few sentences for the description: what it builds
-and the key decisions). Review gate: a select; review reads the `Spec:` document, but answers stay in
-the ticket thread (comments on documents don't reach the session). Each change: edit → commit → sync.
+and the key decisions). Review gate: a select. Comments on the `Spec:`/`Plan:` documents arrive in the
+digest; gate answers still go in the ticket thread. Each change: edit → commit → sync.
 
 **Plan.** Load `superpowers:writing-plans`. Header `Linear: <ID>`; task headings `### Task N: <name>`.
 Commit, then `linear_sync_plan` (absolute path; `summary` as for the spec, plus the task count and

@@ -66,6 +66,7 @@ A write outside the ticket asks first, with **Allow once** / **Deny**:
 | Reply in the agent's thread | The reply is the next turn in the ticket's session. |
 | Comment on a delegated ticket without @mentioning the agent | The agent doesn't wake up. It sees the comment in a "Since your last turn" summary on its next turn. |
 | Edit the ticket or its project | Same as a plain comment: recorded, then summarized on the next turn. |
+| Comment on, edit or @mention the agent in a document | If the document is on a delegated ticket or the agent made it from one, that ticket's next turn sees it. An @mention also gets a short reply in its thread, because Linear can't open a session there. See [Documents](#documents). |
 | @mention the agent in another thread on a delegated ticket | The agent answers there, in the same ticket session. |
 | @mention the agent on a ticket that isn't delegated | A one-off session for that thread only. |
 | Chat with the agent with no ticket, from Workbench or scoped to a project or team | The chat gets its own session; each turn lists the issues and projects newly attached to it, and every Linear write asks first. Linear hasn't yet been seen sending these chats to outside apps, so this is built from the API schema and the first one is logged in full. |
@@ -93,11 +94,11 @@ The tools act as the Linear app, so every write is attributed to it. On failure 
 | `linear_search` | Find issues by text, or filter by team, project, state, assignee, delegate, label or parent. Paged. |
 | `linear_issue_create` | Create an issue with any of the usual fields. It lands in the parent's team and project, or the session ticket's. |
 | `linear_issue_update` | Change an issue's fields, parent or project. `null` clears a field. Issues can't move between teams. |
-| `linear_comment` | Comment on an issue, reply in a thread (`reply_to`), resolve a thread, or edit the app's own marked comment. |
+| `linear_comment` | Comment on an issue, reply in an issue or document thread (`reply_to`), resolve a thread, or edit the app's own marked comment. |
 | `linear_relation` | Add a `blocks`, `blocked_by`, `related` or `duplicate_of` relation between two issues. |
 | `linear_attach` | Upload a local file or link a URL (a GitHub PR becomes a PR attachment) to an issue, or upload a file to embed in a comment. |
 | `linear_session_link` | Show a link, usually the PR, on the agent session. |
-| `linear_document` | Read, create or edit a Linear document on an issue or project. |
+| `linear_document` | Read, create or edit a Linear document on an issue, project, team, cycle or release, or as a nested page. See [Documents](#documents). |
 | `linear_project` | Read a project, post a project update with a health status, create or edit a milestone, or add a link. |
 | `linear_lookup` | List valid teams, states, labels, users, cycles, projects or milestones. |
 | `linear_query` | Run any read-only GraphQL query. Mutations are refused. |
@@ -152,6 +153,17 @@ There is no ticket tree outside a session, so every issue counts as out of scope
 - Attaching the same file twice uploads it twice, and Linear's API can't delete uploads. Linking the same URL twice returns `ALREADY_LINKED`.
 - A file named with `MEDIA:` in a final reply is shown by name and never uploaded.
 
+### Documents
+
+The agent can write documents anywhere an app can, and it sees what people do in its tickets' documents.
+
+- `linear_document` `create` puts a document on an issue, project, team, cycle or release, or makes it a page under another document (`parent`). Without one of these it goes on the session ticket. A cycle is looked up in the session ticket's team.
+- A document on the ticket tree, or a page under a document the agent may already edit, is created without asking. A project, team, cycle or release always asks first.
+- `get` also shows where a document lives, its parent page and its pages.
+- Comments, replies, edits, renames, new documents and deletes reach the "Since your last turn" summary of the delegated ticket the document is on, and of the delegated ticket the agent made it from.
+- The agent answers in a document's comment thread with `linear_comment` (`id` is the document, `reply_to` the comment). It can't start a new inline comment, because Linear needs a text selection for that.
+- An @mention of the agent in a document comment gets one fixed reply in that thread: which ticket picks it up, or how to reach the agent when none does. The agent itself only sees the comment on that ticket's next turn.
+
 ## Requirements
 
 - Hermes Agent v0.23.3 or newer, with the gateway running (`hermes gateway run` or the systemd service).
@@ -199,8 +211,9 @@ Create **one app per Hermes profile** you want in Linear. The app's name and ico
    - **Issue attachments**
    - **Projects**
    - **Project updates**
+   - **Documents**
 
-   *Issue labels* and *Project labels* are not needed (they describe label definitions; labels applied to a ticket arrive with Issues).
+   *Issue labels* and *Project labels* are not needed (they describe label definitions; labels applied to a ticket arrive with Issues). Leave *Inbox notifications* off: with it, every document comment would arrive twice.
 6. Save, then copy the **Client ID**, **Client secret**, and **Webhook signing secret**.
 7. Team access: client-credentials tokens can reach all **public** teams. To use the agent in a private team, add that team on the app's page under **Settings → Applications**.
 
@@ -471,7 +484,8 @@ Everything the plugin does outside Hermes itself, for a quick review before you 
 ## Limitations
 
 - Webhooks only; there is no polling mode, so Linear must be able to reach your listener.
-- Initiatives, customers and project-level agent sessions are not handled. Comments on documents, and edits made to them in Linear, don't reach the session.
+- Initiatives, customers and project-level agent sessions are not handled, initiative documents included.
+- Document activity reaches only the delegated ticket the document is on and the delegated ticket the agent made it from. A document @mention gets a reply, not a session, and an @mention typed in a document's body isn't seen.
 - Files pasted inline into Linear comments or descriptions still appear to the agent as links; issue attachments are listed by `linear_issue_get` (and can be added with `linear_attach`).
 - It needs the default `plugins.isolation: in_process`. Under `plugins.isolation: host` Hermes doesn't load it, because gateway platform adapters must run in the Hermes process.
 
