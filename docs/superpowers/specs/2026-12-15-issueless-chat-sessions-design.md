@@ -58,6 +58,9 @@ A `created` or `prompted` event that has a session id but no issue id (neither
 `agentSession.issueId` nor `agentSession.issue.id`) is a **chat**. That includes a `prompted`
 event for a chat the store has never seen (for example, one created before the deploy).
 
+- Ruling R4: an issueless event whose session id the store already holds with an issue (a ticket
+  session) is not a chat. It takes the ticket path with the stored issue, and its row is never
+  rewritten as `chat`.
 - The dismissal and stop handling at the top of the handler is unchanged: it runs before the
   issue check and is keyed by session id.
 - The store records the session as kind `chat` with `issue_id` NULL. No ticket placeholder is
@@ -126,7 +129,7 @@ The plan checklist from the agent's todo tool still works, because it is keyed b
 
 - Every chat `created` logs one INFO line: `linear: chat session <sid> created (no issue);
   payload=<json>`. The JSON is capped at 20,000 characters. Chats are rare, so there is no
-  once-only flag.
+  once-only flag. It is logged before the actor check (ruling R3), so a refused chat is logged too.
 - The first context read for that session (§5) logs one INFO line with the raw `context` and
   `sourceMetadata` JSON, with the same cap.
 - The no-session-id Ignore is logged at WARNING (§1).
