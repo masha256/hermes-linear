@@ -148,7 +148,16 @@ Reads fill them; old rows read as `None`.
 
 `comment`, `reply` and `mention` never collapse (like issue comments). `edited` and `title`
 collapse per `(issue_id, kind, field, document)`, so an autosave burst is one line; the grouping
-key gains `document`. Quotes use the existing `QUOTE_MAX`; the cap logic is unchanged.
+key gains `document`. Quotes use the existing `QUOTE_MAX`.
+
+**Pending-context cap** (`Store._enforce_cap`, rulings R2 and R13 during implementation): its
+merge step groups by `(kind, field, project, document)`, so two documents' rows never merge, and
+it skips document `comment` / `reply` / `mention` rows entirely (merging them would put one
+comment's quote on another's body). Those rows are only dropped oldest-first when the merge step
+alone can't get under the cap. The digest's own length cap is unchanged.
+
+**Mention ack** (ruling R7): only a mention from an allowed human gets the ack; a bot's mention
+is context only, so two agents can't reply to each other in a loop.
 
 ## 4. `linear_document`
 

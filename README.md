@@ -486,7 +486,7 @@ Everything the plugin does outside Hermes itself, for a quick review before you 
 
 - Webhooks only; there is no polling mode, so Linear must be able to reach your listener.
 - Initiatives, customers and project-level agent sessions are not handled, initiative documents included.
-- Document activity reaches only the delegated ticket the document is on and the delegated ticket the agent made it from. A document @mention gets a reply, not a session, and an @mention typed in a document's body isn't seen.
+- Document activity reaches only the delegated ticket the document is on and the delegated ticket the agent made it from. A document @mention from an allowed user gets a reply, not a session, and an @mention typed in a document's body isn't seen.
 - Files pasted inline into Linear comments or descriptions still appear to the agent as links; issue attachments are listed by `linear_issue_get` (and can be added with `linear_attach`).
 - It needs the default `plugins.isolation: in_process`. Under `plugins.isolation: host` Hermes doesn't load it, because gateway platform adapters must run in the Hermes process.
 
