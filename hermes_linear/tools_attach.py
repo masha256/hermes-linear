@@ -126,6 +126,8 @@ def _message(exc: LinearError) -> str:
 
 
 async def _attach(ctx: agent_tools.ToolContext, a: dict) -> dict:
+    if a["id"] is None and (refusal := agent_tools._ticket_only(ctx)) is not None:
+        return refusal  # RET-309 §6: a Linear chat has no ticket thread to embed in
     if a["id"] is None and (not ctx.is_linear or not ctx.session_issue_id):
         raise _Refusal("NOT_LINEAR_SESSION")  # an embed belongs to a ticket thread
     issue = None
@@ -254,7 +256,9 @@ async def _session_link(ctx: agent_tools.ToolContext, a: dict) -> dict:
     """Add ``{label, url}`` to the current turn's own agent session. No issue is targeted,
     so there is no scope check. Called directly, not through the activity write queue: an
     external URL is not an activity, so its order doesn't matter. Linear de-duplicates a
-    re-added URL (spec §4 item 3)."""
+    re-added URL (spec §4 item 3). Ticket-only: a Linear chat refuses (RET-309 §6)."""
+    if (refusal := agent_tools._ticket_only(ctx)) is not None:
+        return refusal
     turns = getattr(ctx.adapter, "turns", None)
     # Off Linear the context now carries the caller's own session key (RET-148): never
     # look a Linear turn up by it.

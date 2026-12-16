@@ -16,6 +16,7 @@ from test_agent_tools_generic import (FOOTER, SELF, adapter, loop, origin,  # no
                                       pin_ctx, seed_other_team, ws)
 from fake_workspace import PROJECT, TEAM
 
+from hermes_linear import tool_approval
 from hermes_linear.linear_client import LinearError
 from hermes_linear.tool_approval import digest
 from hermes_linear.agent_tools import (TOOL_SCHEMAS, linear_comment, linear_issue_create,
@@ -561,3 +562,153 @@ def test_mode_allow_approves_project_target(pin_ctx, ws, adapter):
     out = linear_issue_create({"title": "Elsewhere", "project": "orion"})
     assert out["ok"] is True and _creates(ws)[0]["projectId"] == ORION
     assert _requests(adapter) == 0
+
+
+# ------------------------------------- a Linear chat with no ticket (RET-309 spec §6)
+
+CHAT_REFUSAL = {"ok": False, "error": "NOT_LINEAR_SESSION",
+                "message": "This Linear chat has no ticket; this tool works only in a "
+                           "ticket's session."}
+LINEAR_FIRST_LINE = "Approve `{}` outside this session's tickets?"
+
+
+def _owned(adapter, table):
+    return adapter._store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def test_chat_comment_asks(pin_ctx, ws, adapter):
+    pin_ctx(chat=True)
+    for args, target, name in ((IN_TREE, "uuid-child", "RET-2"),
+                               (COMMENT, "uuid-other", "OTH-9")):
+        out = linear_comment(dict(args))  # no tree: every issue is a target
+        assert out == {"ok": False, "error": "APPROVAL_REQUIRED",
+                       "message": tool_approval.REQUIRED_TEXT.format(
+                           tool="linear_comment", targets=name)}
+        req = adapter._store.request("sk", digest("linear_comment", args))
+        assert req.targets == [target]
+        assert req.message.splitlines()[0] == LINEAR_FIRST_LINE.format("linear_comment")
+    assert ws.writes() == [] and _requests(adapter) == 2
+
+
+def test_chat_issue_update_asks_then_writes(pin_ctx, ws, adapter):
+    pin_ctx(chat=True)
+    args = {"id": "RET-2", "title": "Renamed"}
+    assert linear_issue_update(dict(args))["error"] == "APPROVAL_REQUIRED"
+    assert ws.writes() == []
+    req = adapter._store.request("sk", digest("linear_issue_update", args))
+    assert req.targets == ["uuid-child"] and req.armed is False
+    adapter._store.arm_request("sk", req.digest)
+    out = linear_issue_update(dict(args))
+    assert out["ok"] is True, out
+    assert [w[0] for w in ws.writes()] == ["issue_update"]
+    assert ws.issues["uuid-child"]["title"] == "Renamed"
+    assert ws.issues["uuid-other"]["title"] == "Unrelated" and ws.issues[SELF]["title"] == (
+        "Session issue")
+    assert linear_issue_update(dict(args))["error"] == "APPROVAL_REQUIRED"  # once only
+    assert len(ws.writes()) == 1
+
+
+def test_chat_create_no_parent_uses_defaults(pin_ctx, ws, adapter):
+    pin_ctx(chat=True)
+    _outside_dest(adapter, project=PROJECT["name"])
+    args = {"title": "From a chat", "description": "Body"}
+    out = linear_issue_create(dict(args))
+    assert out["error"] == "APPROVAL_REQUIRED", out
+    assert out["message"] == tool_approval.REQUIRED_TEXT.format(
+        tool="linear_issue_create", targets="destination RET / Hermes")
+    req = adapter._store.request("sk", digest("linear_issue_create", args))
+    assert req.targets == [f"destination:{TEAM}/{PROJECT['id']}"]
+    assert req.message.splitlines()[0] == LINEAR_FIRST_LINE.format("linear_issue_create")
+    assert ws.writes() == [] and _calls_named(ws, "issue_get") == []  # no session ticket
+    adapter._store.arm_request("sk", req.digest)
+    done = linear_issue_create(dict(args))
+    assert done["ok"] is True, done
+    stored = ws.issues[done["issue"]["id"]]
+    assert stored["team"] == TEAM and stored["project"] == PROJECT
+    assert _creates(ws)[0]["description"] == "Body"  # no origin footer in a chat
+
+
+def test_chat_approved_create_records_nothing(pin_ctx, ws, adapter):
+    pin_ctx(chat=True)
+    _outside_dest(adapter)
+    for args in ({"title": "Loose"}, {"title": "Sub", "parent": "RET-2"}):
+        assert linear_issue_create(dict(args))["error"] == "APPROVAL_REQUIRED"
+        adapter._store.arm_request("sk", digest("linear_issue_create", args))
+        done = linear_issue_create(dict(args))
+        assert done["ok"] is True, done
+        assert _owned(adapter, "created_issues") == 0
+        # not owned: the next write to it asks again
+        again = {"id": done["issue"]["id"], "body": "more"}
+        assert linear_comment(dict(again))["error"] == "APPROVAL_REQUIRED"
+    assert adapter._store.created_by(SELF) == set()
+    assert _owned(adapter, "created_documents") == 0
+    assert [w[0] for w in ws.writes()] == ["issue_create", "issue_create"]
+
+
+def test_chat_setting_is_out_of_scope_writes(pin_ctx, ws, adapter):
+    pin_ctx(chat=True)
+    _outside(adapter, "deny")  # the off-Linear knob has no effect in a chat
+    assert linear_comment(dict(IN_TREE))["error"] == "APPROVAL_REQUIRED"
+    _outside(adapter, "allow")
+    assert linear_comment(dict(IN_TREE))["error"] == "APPROVAL_REQUIRED"
+    _mode(adapter, "deny")
+    assert linear_comment(dict(IN_TREE)) == {"ok": False, "error": "OUT_OF_SCOPE"}
+    assert ws.writes() == []
+    _outside(adapter, "deny")
+    _mode(adapter, "allow")
+    out = linear_comment(dict(IN_TREE))
+    assert out["ok"] is True, out
+    assert [c["body"] for c in _comments_on(ws, "uuid-child")] == ["hi"]  # no footer
+
+
+def test_chat_rule_key_is_linear(pin_ctx, ws, adapter, monkeypatch):
+    from hermes_linear import adapter as adapter_mod, hooks
+
+    pin_ctx(chat=True)
+    assert linear_comment(dict(IN_TREE))["error"] == "APPROVAL_REQUIRED"
+    monkeypatch.setattr(adapter_mod, "ADAPTERS", {"default": adapter})
+    env = {"HERMES_SESSION_PLATFORM": "linear", "HERMES_SESSION_KEY": "sk"}
+    monkeypatch.setattr(hooks, "get_session_env", lambda name, default="": env.get(name,
+                                                                                    default))
+    dg = digest("linear_comment", IN_TREE)
+    directive = hooks._approve_directive("linear_comment", dict(IN_TREE))
+    assert directive is not None and directive["action"] == "approve"
+    assert directive["rule_key"] == tool_approval.rule_key("linear_comment", dg) == (
+        f"linear_comment:{dg}")
+    assert ":outside:" not in directive["rule_key"]
+    assert directive["message"].splitlines()[0] == LINEAR_FIRST_LINE.format("linear_comment")
+
+
+def test_chat_ticket_only_tools_refuse(pin_ctx, ws, adapter, tmp_path):
+    pin_ctx(chat=True)
+    assert linear_task_state({"id": "RET-2", "state": "in_progress"}) == CHAT_REFUSAL
+    assert linear_task_state({"id": "RET-2", "state": "blocked", "question": "?"}) == (
+        CHAT_REFUSAL)
+    spec = tmp_path / "spec.md"
+    spec.write_text("# Spec\n\nLinear: RET-1\n", encoding="utf-8")
+    assert linear_sync_spec({"path": str(spec), "summary": "S."}) == CHAT_REFUSAL
+    plan = tmp_path / "plan.md"
+    plan.write_text("# Plan\n\nLinear: RET-1\n\n### Task 1: Alpha\n\nDo it.\n",
+                    encoding="utf-8")
+    assert linear_sync_plan({"path": str(plan), "summary": "S."}) == CHAT_REFUSAL
+    assert plan.read_text(encoding="utf-8").count("RET-") == 1  # no IDs written back
+    assert ws.writes() == [] and _requests(adapter) == 0
+
+
+def test_ticket_only_helper():
+    from hermes_linear import agent_tools
+
+    assert agent_tools.CHAT_NO_TICKET == CHAT_REFUSAL["message"]
+    chat = agent_tools.ToolContext(adapter=None, client=None, session_issue_id=None,
+                                   session_key="sk", is_linear=True, chat=True)
+    assert agent_tools._ticket_only(chat) == CHAT_REFUSAL
+    assert agent_tools._treeless(chat) is True
+    ticket = dataclasses.replace(chat, chat=False, session_issue_id=SELF)
+    assert agent_tools._ticket_only(ticket) is None
+    assert agent_tools._treeless(ticket) is False
+    off = dataclasses.replace(chat, chat=False, is_linear=False, outside=True)
+    assert agent_tools._ticket_only(off) is None and agent_tools._treeless(off) is True
+
+
+def _calls_named(ws, name):
+    return [c[1] for c in ws.calls if c[0] == name]

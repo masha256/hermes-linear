@@ -336,6 +336,31 @@ def test_resolve_context_unknown_linear_turn_has_no_ticket(bg_loop, registry, se
     ctx = agent_tools.resolve_context()
     assert ctx.adapter is a and ctx.is_linear is True and ctx.session_issue_id is None
     assert ctx.outside is False  # RET-148: a Linear call without its ticket is not outside
+    assert ctx.chat is False  # RET-309: no turn found is not a chat
+
+
+def test_resolve_sets_chat(bg_loop, registry, session):
+    """RET-309 Ruling R1: a found turn keyed ``chat:<sid>`` is a chat (no session issue,
+    still Linear); the routing rule order is kept across adapters."""
+    a = new_adapter(bg_loop)
+    registry["a"] = a
+    put_turn(a, "agent:a:linear:dm:chat:s1", "chat:s1")
+    session(platform="linear", key="agent:a:linear:dm:chat:s1")
+    ctx = agent_tools.resolve_context()
+    assert ctx.adapter is a and ctx.chat is True and ctx.session_issue_id is None
+    assert ctx.is_linear is True and ctx.outside is False
+    assert ctx.session_key == "agent:a:linear:dm:chat:s1"
+    # a ticket turn on another adapter, found by a later rule, never wins over it
+    b = new_adapter(bg_loop)
+    registry["b"] = b
+    put_turn(b, "agent:b:linear:dm:ISSUE-2:1", "ISSUE-2:1", mid="m2")
+    session(platform="linear", key="agent:a:linear:dm:chat:s1", message_id="m2")
+    ctx = agent_tools.resolve_context()
+    assert ctx.adapter is a and ctx.chat is True and ctx.session_issue_id is None
+    # and a ticket turn found by key is not a chat
+    session(platform="linear", key="agent:b:linear:dm:ISSUE-2:1")
+    ctx = agent_tools.resolve_context()
+    assert ctx.adapter is b and ctx.chat is False and ctx.session_issue_id == "ISSUE-2"
 
 
 # ------------------------------------------------- created-issue scope lifecycle (RET-110)

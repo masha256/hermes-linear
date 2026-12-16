@@ -151,19 +151,21 @@ def _parse(args: dict) -> dict:
 
 async def _project(ctx: agent_tools.ToolContext, ref: str | None) -> dict:
     """The project ``{id, name}``: ``ref`` resolved through the directory; else the session
-    ticket's project; else, outside a Linear session, ``default_project`` (a miss names the
-    setting). None of them: ``PROJECT_NOT_FOUND`` with the workspace's projects as
-    ``candidates`` (spec §1.1)."""
+    ticket's project; else, with no tree (outside a Linear session, or a Linear chat;
+    ``agent_tools._treeless``), ``default_project`` (a miss names the setting). None of
+    them: ``PROJECT_NOT_FOUND`` with the workspace's projects as ``candidates`` (spec
+    §1.1)."""
     names = directory.for_client(ctx.client)
     if ref is not None:
         row = await names.resolve("projects", "", ref, issue_fields._by_name)
         return {"id": row["id"], "name": row.get("name") or row["id"]}
-    if ctx.session_issue_id and not ctx.outside:
+    treeless = agent_tools._treeless(ctx)
+    if ctx.session_issue_id and not treeless:
         issue = await ctx.client.issue_get(ctx.session_issue_id)
         project = issue.get("project") or {}
         if project.get("id"):
             return {"id": project["id"], "name": project.get("name") or project["id"]}
-    elif ctx.outside:
+    elif treeless:
         settings = getattr(ctx.adapter, "_settings", None)
         default = (getattr(settings, "default_project", "") or "").strip()
         if default:
@@ -197,8 +199,9 @@ async def _get(ctx: agent_tools.ToolContext, a: dict) -> dict:
 
 
 async def _session_project(ctx: agent_tools.ToolContext, a: dict) -> dict:
-    """A write's project: a Linear call needs its ticket (as ``linear_document`` update)."""
-    if not ctx.outside and (not ctx.is_linear or not ctx.session_issue_id):
+    """A write's project: a Linear call needs its ticket (as ``linear_document`` update),
+    unless it has no tree (``agent_tools._treeless``)."""
+    if not agent_tools._treeless(ctx) and (not ctx.is_linear or not ctx.session_issue_id):
         raise _Refusal("NOT_LINEAR_SESSION")
     return await _project(ctx, a["project"])
 

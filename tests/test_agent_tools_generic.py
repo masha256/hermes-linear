@@ -60,12 +60,16 @@ def pin_ctx(monkeypatch, adapter):
 
     ``linear=False`` is a call from another platform (``outside``, RET-148): no session
     issue, but the caller's session key stays bound (``outside=False`` drops it too)."""
-    def pin(*, linear=True, outside=None, issue=SELF, key="sk", ad=adapter):
+    def pin(*, linear=True, outside=None, issue=SELF, key="sk", ad=adapter, chat=False):
+        # chat=True: a Linear chat with no ticket (RET-309 spec §6), session key bound
         outside = (not linear) if outside is None else outside
+        if chat:
+            issue = None
         ctx = agent_tools.ToolContext(adapter=ad, client=getattr(ad, "client", None),
                                       session_issue_id=issue if linear else None,
                                       session_key=key if (linear or outside) else None,
-                                      is_linear=linear, outside=outside)
+                                      is_linear=linear, outside=outside,
+                                      **({"chat": True} if chat else {}))
         monkeypatch.setattr(agent_tools, "resolve_context", lambda session_id=None: ctx)
         return ctx
     pin()

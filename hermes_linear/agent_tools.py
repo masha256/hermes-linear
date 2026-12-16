@@ -102,6 +102,33 @@ class ToolContext:
     #: session issue, ``session_key`` is the caller's own. Gated writes then go through
     #: ``outside_session_writes``. A Linear call without its ticket is NOT outside.
     outside: bool = False
+    #: The call comes from a Linear chat with no ticket (RET-309 spec §6): Linear, but no
+    #: session issue and no tree. Gated writes take RET-148's no-tree path (``_treeless``)
+    #: with Linear's setting, select and approval keys; ticket-only tools refuse.
+    chat: bool = False
+
+
+#: A ticket-only tool's answer in a Linear chat with no ticket (RET-309 spec §6).
+CHAT_NO_TICKET = ("This Linear chat has no ticket; this tool works only in a ticket's "
+                  "session.")
+
+
+def _treeless(ctx: ToolContext) -> bool:
+    """True when the call has no session tree: off Linear (``outside``, RET-148) or in a
+    Linear chat with no ticket (``chat``, RET-309). Every issue is then out of scope, a
+    create with no parent goes to ``default_team`` / ``default_project``, and nothing is
+    recorded as owned. Only the "no tree" checks use this; the "off Linear" ones (the
+    ``outside_session_writes`` setting, its wording, approval key and origin footer) stay
+    on ``ctx.outside``."""
+    return ctx.outside or ctx.chat
+
+
+def _ticket_only(ctx: ToolContext) -> dict | None:
+    """A ticket-only tool's refusal in a Linear chat (``NOT_LINEAR_SESSION`` with
+    ``CHAT_NO_TICKET``), else None: the tool's own checks decide."""
+    if ctx.chat:
+        return {**_err("NOT_LINEAR_SESSION"), "message": CHAT_NO_TICKET}
+    return None
 
 
 def _err(code: str) -> dict:
@@ -144,23 +171,38 @@ def _on_loop(loop: asyncio.AbstractEventLoop) -> bool:
         return False
 
 
-async def _lookup(ad: Any, env: dict) -> list[str | None]:
-    """On ``ad``'s loop: the issue id this adapter owns for ``env``, by key / message / chat.
+#: A routing rule's hit (Ruling R1): ``(issue, raw Hermes chat id)``. A chat turn's issue
+#: is None, so the raw id is what tells "chat turn found" from "no turn found".
+_Hit = tuple[str | None, str]
 
-    Mirrors ``hooks._route``. Returns one entry per routing rule, ``None`` where it misses.
+
+def _hit(t: Any) -> _Hit | None:
+    """A found ``Target`` as a hit: its issue and raw chat id; None when it owns neither
+    an issue nor a chat."""
+    if t is None:
+        return None
+    raw = t.key[0]
+    issue = _issue_of(raw)
+    is_chat = isinstance(raw, str) and raw.startswith(router.CHAT_PREFIX)
+    return (issue, str(raw)) if issue or is_chat else None
+
+
+async def _lookup(ad: Any, env: dict) -> list[_Hit | None]:
+    """On ``ad``'s loop: the turn this adapter owns for ``env``, by key / message / chat.
+
+    Mirrors ``hooks._route``. Returns one entry per routing rule, ``None`` where it misses;
+    a hit carries the issue id and the raw Hermes chat id (``chat:<sid>`` for a chat).
     """
-    out: list[str | None] = [None, None, None]
+    out: list[_Hit | None] = [None, None, None]
     key = env.get("session_key")
     if key:
         try:
-            t = ad.outbound.tool_target_for_key(key)
-            out[0] = _issue_of(t.key[0]) if t is not None else None
+            out[0] = _hit(ad.outbound.tool_target_for_key(key))
         except Exception as exc:  # noqa: BLE001
             log.debug("linear: tool context key lookup failed: %s", type(exc).__name__)
     for i, by_message in ((1, True), (2, False)):
         try:
-            t = ad.outbound.tool_target(env, by_message=by_message)
-            out[i] = _issue_of(t.key[0]) if t is not None else None
+            out[i] = _hit(ad.outbound.tool_target(env, by_message=by_message))
         except Exception as exc:  # noqa: BLE001 - e.g. store closed mid-disconnect
             log.debug("linear: tool context lookup failed: %s", type(exc).__name__)
     return out
@@ -206,13 +248,13 @@ def _resolve(session_id: str | None) -> ToolContext:
     log.debug("linear: tool context (session_id=%s, key=%s, linear=%s)",
               session_id, env["session_key"], is_linear)
 
-    def ctx(ad: Any, issue: str | None) -> ToolContext:
+    def ctx(ad: Any, issue: str | None, chat: bool = False) -> ToolContext:
         # Outside Linear the caller's own session key is kept: the gate stores and arms
         # approval requests under it (RET-148 spec §2).
         return ToolContext(adapter=ad, client=getattr(ad, "client", None) if ad else None,
                            session_issue_id=issue if is_linear else None,
                            session_key=env["session_key"],
-                           is_linear=is_linear, outside=not is_linear)
+                           is_linear=is_linear, outside=not is_linear, chat=chat)
 
     if not is_linear:
         return ctx(fallback, None)
@@ -221,7 +263,7 @@ def _resolve(session_id: str | None) -> ToolContext:
         if _on_loop(loop):
             # Q3 dispatch_tool path: never block the loop; run_on_adapter refuses next.
             return ctx(ad, None)
-    found: list[tuple[Any, list[str | None]]] = []
+    found: list[tuple[Any, list[_Hit | None]]] = []
     for ad, loop in live:
         try:
             fut = asyncio.run_coroutine_threadsafe(_lookup(ad, env), loop)
@@ -236,8 +278,11 @@ def _resolve(session_id: str | None) -> ToolContext:
             log.debug("linear: tool context lookup on %r failed: %s", ad, type(exc).__name__)
     for rule in range(3):
         for ad, hits in found:
-            if hits[rule]:
-                return ctx(ad, hits[rule])
+            hit = hits[rule]
+            if hit is not None:
+                issue, raw = hit
+                # A chat turn (RET-309 Ruling R1): no session issue, still Linear.
+                return ctx(ad, issue, chat=raw.startswith(router.CHAT_PREFIX))
     return ctx(fallback, None)
 
 
@@ -572,12 +617,13 @@ async def _writable(ctx: ToolContext, ref: str) -> dict:
     issue returned, so the body must call ``gate.check()`` before writing. Any other code,
     or ``OUT_OF_SCOPE`` on an approved pass, is refused.
 
-    Outside a Linear session (``ctx.outside``; RET-148 spec §2 item 1) there is no tree:
+    Outside a Linear session (``ctx.outside``; RET-148 spec §2 item 1) or in a Linear chat
+    with no ticket (``ctx.chat``; RET-309 spec §6) there is no tree (``_treeless``):
     every issue is out of scope, so a gated first pass records it without a scope walk and
     an approved pass writes only its approved issues. A caller without a gate is refused
     ``NOT_LINEAR_SESSION`` before anything is fetched.
     """
-    if ctx.outside:
+    if _treeless(ctx):
         gate = ctx.gate
         if gate is None:
             raise _Refusal("NOT_LINEAR_SESSION")
@@ -798,11 +844,12 @@ async def _outside_destination(ctx: ToolContext, team_id: str, project_id: str |
 
 async def _create(ctx: ToolContext, a: dict) -> dict:
     """Base team and project (RET-121 spec §1.2): the parent's with ``parent``, else the
-    session ticket's, or outside a Linear session ``default_team`` / ``default_project``
-    (RET-148 spec §3). Inside, an explicit team / project other than the base is a target;
-    outside, the resulting destination always is. Outside the description carries the
-    origin footer and nothing is recorded in ``created_issues``."""
-    if ctx.outside:
+    session ticket's, or with no tree (``_treeless``: outside a Linear session, RET-148
+    spec §3, or a Linear chat, RET-309 spec §6) ``default_team`` / ``default_project``.
+    Inside, an explicit team / project other than the base is a target; with no tree,
+    the resulting destination always is, and nothing is recorded in ``created_issues``.
+    Only outside does the description carry the origin footer."""
+    if _treeless(ctx):
         if ctx.gate is None:  # only ever run through _gated
             raise _Refusal("NOT_LINEAR_SESSION")
     elif not ctx.is_linear or not ctx.session_issue_id:
@@ -812,14 +859,14 @@ async def _create(ctx: ToolContext, a: dict) -> dict:
         parent = await _writable(ctx, a["parent"].strip())
     if parent is not None:
         base_team, base_project = _team_of(parent), _project_of(parent)
-    elif ctx.outside:
+    elif _treeless(ctx):
         base_team, base_project = await _outside_base(ctx, a["fields"])
     else:
         home = await ctx.client.issue_get(ctx.session_issue_id)
         base_team, base_project = _team_of(home), _project_of(home)
     r = await issue_fields.resolve(ctx, a["fields"], team_id=base_team,
                                    project_id=base_project)
-    if ctx.outside:
+    if _treeless(ctx):
         await _outside_destination(ctx, r.team_id, r.project_id)
     else:
         if r.team is not None and r.team["id"] != base_team:
@@ -844,7 +891,7 @@ async def _create(ctx: ToolContext, a: dict) -> dict:
     inp.update({k: v for k, v in r.input.items() if k not in ("teamId", "projectId")})
     _check_gate(ctx)
     issue = await ctx.client.issue_create(inp)
-    if not ctx.outside:  # no session ticket to key it by (RET-148 Q2.6)
+    if not _treeless(ctx):  # no session ticket to key it by (RET-148 Q2.6, RET-309 §6)
         _record_created(ctx, issue["id"])  # the UUID Linear returned, never the identifier
     return {"ok": True, "issue": issue}
 
@@ -1117,7 +1164,7 @@ async def _write_document(ctx: ToolContext, issue: dict, doc: dict | None, title
         made = await client.document_create(title, content, issue_id=issue["id"],
                                             project_id=None)
         store = getattr(ctx.adapter, "_store", None)
-        if ctx.session_issue_id and not ctx.outside and store is not None:
+        if ctx.session_issue_id and not _treeless(ctx) and store is not None:
             store.record_document(ctx.session_issue_id, made["id"])
         return {"document_id": made["id"], "document_url": made.get("url"),
                 "document_created": True, "document_skipped": False}
@@ -1145,6 +1192,8 @@ async def _sync_document(ctx: ToolContext, issue: dict, kind: str, title: str,
 
 
 async def _sync_spec(ctx: ToolContext, a: dict) -> dict:
+    if (refusal := _ticket_only(ctx)) is not None:
+        return refusal
     issue = await _writable(ctx, a["ticket"])
     doc = await _sync_document(ctx, issue, "Spec", a["title"], a["content"])
     current = issue.get("description")
@@ -1260,6 +1309,8 @@ async def _resolve_tasks(ctx: ToolContext, project: dict, tasks: list,
 
 
 async def _sync_plan(ctx: ToolContext, a: dict) -> dict:
+    if (refusal := _ticket_only(ctx)) is not None:
+        return refusal
     client, info, tasks = ctx.client, a["info"], a["tasks"]
     project = await _writable(ctx, a["ticket"])
     pid, team = project["id"], _team_of(project)
@@ -1451,6 +1502,8 @@ def _track_open_task(ctx: ToolContext, task_id: str, open_: bool) -> None:
 
 
 async def _task_state(ctx: ToolContext, a: dict) -> dict:
+    if (refusal := _ticket_only(ctx)) is not None:
+        return refusal
     client, state = ctx.client, a["state"]
     task = await _writable(ctx, a["id"])
     team = _team_of(task)
