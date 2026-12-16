@@ -18,17 +18,30 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 from .constants import DEDUP_TTL_S, MAX_PENDING_ITEMS, TEST_WEBHOOK_PREFIX, USER_CACHE_TTL_S
 from .models import ContextItem
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 Mode = Literal["untouched", "mention", "delegated"]
 _MODES = ("untouched", "mention", "delegated")
 
-_SCHEMA = """
+# The ``sessions`` columns and index, shared by ``_SCHEMA`` and the v1 -> v2 rebuild.
+# ``issue_id`` is NULL only for kind ``chat`` (RET-309 §3; enforced in ``record_session``).
+_SESSIONS_COLUMNS = """(
+    agent_session_id TEXT PRIMARY KEY,
+    issue_id         TEXT,
+    root_comment_id  TEXT,
+    kind             TEXT NOT NULL
+                     CHECK (kind IN ('delegation', 'mention', 'comment', 'plugin', 'chat')),
+    plugin_created   INTEGER NOT NULL DEFAULT 0,
+    created_at       REAL NOT NULL
+)"""
+_SESSIONS_INDEX = "CREATE INDEX IF NOT EXISTS sessions_root ON sessions(root_comment_id)"
+
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS tickets (
     issue_id    TEXT PRIMARY KEY,
     identifier  TEXT,
@@ -42,16 +55,8 @@ CREATE TABLE IF NOT EXISTS tickets (
 );
 CREATE INDEX IF NOT EXISTS tickets_project ON tickets(project_id, mode);
 
-CREATE TABLE IF NOT EXISTS sessions (
-    agent_session_id TEXT PRIMARY KEY,
-    issue_id         TEXT NOT NULL,
-    root_comment_id  TEXT,
-    kind             TEXT NOT NULL
-                     CHECK (kind IN ('delegation', 'mention', 'comment', 'plugin')),
-    plugin_created   INTEGER NOT NULL DEFAULT 0,
-    created_at       REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS sessions_root ON sessions(root_comment_id);
+CREATE TABLE IF NOT EXISTS sessions {_SESSIONS_COLUMNS};
+{_SESSIONS_INDEX};
 
 CREATE TABLE IF NOT EXISTS turns (
     seq              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,6 +186,14 @@ CREATE TABLE IF NOT EXISTS superpowers_sessions (
     issue_id         TEXT NOT NULL,
     at               REAL NOT NULL
 );
+
+-- Context entries already shown to an issueless chat session (RET-309 §5), by entry key.
+CREATE TABLE IF NOT EXISTS chat_context (
+    agent_session_id TEXT NOT NULL,
+    entry_key        TEXT NOT NULL,
+    shown_at         REAL NOT NULL,
+    PRIMARY KEY (agent_session_id, entry_key)
+);
 """
 
 # Approval requests older than this are pruned on ``put_request`` and never taken.
@@ -223,7 +236,7 @@ class Ticket:
 @dataclass(frozen=True)
 class SessionRow:
     agent_session_id: str
-    issue_id: str
+    issue_id: str | None  # None only for an issueless ``chat`` session (RET-309)
     root_comment_id: str | None
     kind: str
     plugin_created: bool
@@ -286,6 +299,30 @@ def _request_row(r: sqlite3.Row) -> ApprovalRequest:
         armed=bool(r["armed"]), created_at=r["created_at"])
 
 
+def _migrate_sessions_v2(conn: sqlite3.Connection) -> None:
+    """Schema v1 -> v2 (RET-309 §3): ``sessions`` gains kind ``chat`` and a nullable
+    ``issue_id``. SQLite cannot change a CHECK or NOT NULL in place, so the table is rebuilt
+    (new table, copy, drop, rename, index) in one transaction. A no-op once the stored DDL
+    already accepts ``chat`` (a fresh database, or one migrated before)."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").fetchone()
+    if row is None or "'chat'" in row[0]:
+        return
+    # A savepoint is a transaction whether or not the connection already has one open.
+    conn.execute("SAVEPOINT sessions_v2")
+    try:
+        conn.execute(f"CREATE TABLE sessions_new {_SESSIONS_COLUMNS}")
+        conn.execute("INSERT INTO sessions_new SELECT * FROM sessions")
+        conn.execute("DROP TABLE sessions")
+        conn.execute("ALTER TABLE sessions_new RENAME TO sessions")
+        conn.execute(_SESSIONS_INDEX)
+    except BaseException:
+        conn.execute("ROLLBACK TO sessions_v2")
+        conn.execute("RELEASE sessions_v2")
+        raise
+    conn.execute("RELEASE sessions_v2")
+
+
 class Store:
     """Thin, thread-safe wrapper over the plugin's SQLite connection."""
 
@@ -304,7 +341,10 @@ class Store:
             for col, ddl in _REQUEST_COLUMNS:  # pre-armed_at databases
                 if col not in req_cols:
                     conn.execute(f"ALTER TABLE approval_requests ADD COLUMN {col} {ddl}")
-            if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version < 2:
+                _migrate_sessions_v2(conn)
+            if version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
 
@@ -429,11 +469,16 @@ class Store:
     def record_session(
         self,
         agent_session_id: str,
-        issue_id: str,
+        issue_id: str | None,
         root_comment_id: str | None,
         kind: str,
         plugin_created: bool = False,
     ) -> None:
+        """Record (or update) one agent session. ``issue_id`` is ``None`` only for kind
+        ``chat``, a session with no issue (RET-309 §3); any other kind raises ``ValueError``."""
+        if issue_id is None and kind != "chat":
+            raise ValueError(f"a {kind!r} session needs an issue")
+
         def go() -> None:
             self.conn.execute(
                 """
@@ -517,6 +562,24 @@ class Store:
             r = self._one("SELECT 1 FROM superpowers_sessions WHERE agent_session_id = ?",
                           (agent_session_id,))
         return r is not None
+
+    # chat context (RET-309 §5) -------------------------------------------
+
+    def chat_context_shown(self, agent_session_id: str) -> set[str]:
+        """Keys of the context entries already shown to chat session ``agent_session_id``."""
+        with self._lock:
+            rows = self._all("SELECT entry_key FROM chat_context WHERE agent_session_id = ?",
+                             (agent_session_id,))
+        return {r["entry_key"] for r in rows}
+
+    def mark_chat_context(self, agent_session_id: str, keys: Iterable[str]) -> None:
+        """Mark ``keys`` shown to chat session ``agent_session_id`` (idempotent per key)."""
+        now = time.time()
+        rows = [(agent_session_id, k, now) for k in keys]
+        if rows:
+            self._write(lambda: self.conn.executemany(
+                "INSERT OR IGNORE INTO chat_context (agent_session_id, entry_key, shown_at) "
+                "VALUES (?, ?, ?)", rows))
 
     # turns ---------------------------------------------------------------
 
