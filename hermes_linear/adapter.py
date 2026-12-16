@@ -38,7 +38,7 @@ from .outbound import Outbound, media_text
 from .presentation import PlanRebuilder, add_pr_link
 from .models import (AddContext, AwaitDelegation, Fatal, Ignore, Interrupt, LinkPR, Refuse,
                      Reply, ResolveControl, SetMode, SetTitle, StartTurn)
-from .router import RouterContext, route
+from .router import CHAT_PREFIX, RouterContext, chat_issue, route
 from .sessions_open import SessionOpener, write_session_title
 from .settings import (
     GLOBAL_ALLOWLIST_WARNING, Settings, SettingsError, load_scoped_settings, only_global_allowlist,
@@ -363,7 +363,10 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._mark_disconnected()
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
-        issue_id = str(chat_id).split(":", 1)[0]
+        issue_id = chat_issue(chat_id)
+        if issue_id is None:  # RET-309: a chat (agent session with no issue)
+            sid = str(chat_id or "")[len(CHAT_PREFIX):]
+            return {"name": f"Linear chat {sid[:8]}", "type": "dm", "chat_id": chat_id}
         ticket = self._store.ticket(issue_id) if self._store is not None else None
         ident = (ticket.identifier if ticket else None) or issue_id
         return {"name": f"Linear {ident}", "type": "dm", "chat_id": chat_id}

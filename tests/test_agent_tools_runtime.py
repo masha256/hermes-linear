@@ -286,6 +286,17 @@ def test_not_connected(registry, session):
 # ----------------------------------------------------------------- resolve_context
 
 
+def test_issue_of_uses_router_chat_issue(monkeypatch):
+    assert agent_tools._issue_of("ISSUE-2:1") == "ISSUE-2"
+    assert agent_tools._issue_of("ISSUE-2") == "ISSUE-2"
+    assert agent_tools._issue_of("chat:abc") is None  # RET-309: a chat has no issue
+    assert agent_tools._issue_of(None) is None
+    assert agent_tools._issue_of("") is None
+    from hermes_linear import router
+    monkeypatch.setattr(router, "chat_issue", lambda chat_id: f"via-router:{chat_id}")
+    assert agent_tools._issue_of("X:1") == "via-router:X:1"  # one shared helper
+
+
 def test_resolve_context_by_session_key(bg_loop, registry, session):
     first, second = new_adapter(bg_loop), new_adapter(bg_loop)
     registry["a"], registry["b"] = first, second

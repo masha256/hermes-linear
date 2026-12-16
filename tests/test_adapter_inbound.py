@@ -903,6 +903,16 @@ async def test_get_chat_info(env):
     assert info["type"] == "dm" and "RET-62" in info["name"]
 
 
+async def test_get_chat_info_chat_key(env):
+    a, client, gw, store, order = env
+    chat_id = "chat:abcdef1234-5678-4000-8000-000000000000"
+    info = await a.get_chat_info(chat_id)
+    assert info == {"name": "Linear chat abcdef12", "type": "dm", "chat_id": chat_id}
+    # an issue key still names the issue (fallback to the raw id without a ticket row)
+    info = await a.get_chat_info("issue-9:2")
+    assert info == {"name": "Linear issue-9", "type": "dm", "chat_id": "issue-9:2"}
+
+
 async def test_dispatch_error_frees_fifo(env, monkeypatch):
     a, client, gw, store, order = env
     real = a.build_source

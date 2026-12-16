@@ -32,7 +32,7 @@ from typing import Any, Callable, Coroutine
 from gateway.session_context import get_session_env
 
 from . import adapter as adapter_mod
-from . import directory, graphql_guard, issue_fields, sync, tool_approval
+from . import directory, graphql_guard, issue_fields, router, sync, tool_approval
 from .constants import PLAN_SYNC_TIMEOUT_S, TOOL_TIMEOUT_S
 from .linear_client import LinearError
 
@@ -115,8 +115,8 @@ def _internal(exc: BaseException, where: str) -> dict:
 
 
 def _issue_of(chat_id: Any) -> str | None:
-    """The Linear issue id of a Hermes chat id (``<issue>[:<suffix>]``, as adapter.py)."""
-    return str(chat_id).split(":", 1)[0] if chat_id else None
+    """The Linear issue id of a Hermes chat id (``<issue>[:<suffix>]``); None for a chat."""
+    return router.chat_issue(chat_id)
 
 
 def _session() -> dict:
