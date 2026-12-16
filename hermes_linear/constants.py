@@ -16,6 +16,10 @@ SNAPSHOT_DESCRIPTION = 2_000
 RESULT_PREVIEW = 500
 #: RET-309 §4: characters of a chat's created payload / first context in one INFO line.
 PAYLOAD_LOG_CAP = 20_000
+#: RET-309 §5 chat context: query budget, new entries per turn, characters per raw entry.
+CHAT_CONTEXT_TIMEOUT_S = 10.0
+CHAT_CONTEXT_MAX_NEW = 20
+CHAT_CONTEXT_RAW_CAP = 2_000
 USER_CACHE_TTL_S = 3_600
 TOKEN_RENEW_MARGIN_S = 86_400
 TEST_WEBHOOK_PREFIX = "hermes-linear-test-"  # webhookId prefix of `hermes linear test` probes

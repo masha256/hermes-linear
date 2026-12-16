@@ -80,6 +80,29 @@ class FakeClient:
         self.update_delay = 0.0  # update_session hangs this long (RET-308 title bound)
         self.updates_done: list[tuple] = []  # update_session calls that completed
         self.links: list[tuple] = []  # update_session(added_external_urls=...) (RET-308 §3)
+        # RET-309 §5 chat context: agent session id -> {"context", "sourceMetadata"}.
+        self.session_contexts: dict[str, dict] = {}
+        self.context_error: Exception | None = None  # session_context raises this
+        self.context_delay = 0.0  # session_context hangs this long
+        self.issue_briefs: dict[str, dict] = {}
+        self.project_briefs: dict[str, dict] = {}
+
+    async def session_context(self, sid):
+        self.calls.append(("session_context", sid))
+        if self.context_delay:
+            await asyncio.sleep(self.context_delay)
+        if self.context_error is not None:
+            raise self.context_error
+        return copy.deepcopy(self.session_contexts.get(
+            sid, {"context": [], "sourceMetadata": None}))
+
+    async def issues_brief(self, ids):
+        self.calls.append(("issues_brief", list(ids)))
+        return {i: copy.deepcopy(self.issue_briefs[i]) for i in ids if i in self.issue_briefs}
+
+    async def projects_brief(self, ids):
+        self.calls.append(("projects_brief", list(ids)))
+        return {i: copy.deepcopy(self.project_briefs[i]) for i in ids if i in self.project_briefs}
 
     async def update_session(self, sid, *, plan=None, external_urls=None,
                              added_external_urls=None, summary=None):
@@ -1547,3 +1570,118 @@ async def test_restore_plan_and_controls_skip_chat(env, plan_requests, monkeypat
     assert store.control("clar-c") is None
     assert by_issue == [] and newest == [] and plan_requests == []
     assert client.links == [] and client.calls == []
+
+
+# ------------------------------- RET-309 §5: the chat-context block
+
+
+C_CONTEXT = [{"issueId": "i1"}, {"type": "project", "id": "p1"}, {"type": "doc", "x": 1}]
+C_BLOCK = "\n".join([
+    "Chat context (attached in Linear):",
+    "- Issue RET-12 · Fix login · In Progress · https://x/RET-12",
+    "- Project hermes-linear · Started · https://x/p",
+    '- Other: {"type":"doc","x":1}',
+])
+
+
+def _chat_context_env(client, store, order, monkeypatch):
+    store.record_session(C_SID, None, None, "chat")
+    client.session_contexts[C_SID] = {"context": C_CONTEXT, "sourceMetadata": {"type": "chat"}}
+    client.issue_briefs["i1"] = {"id": "i1", "identifier": "RET-12", "title": "Fix login",
+                                 "state": "In Progress", "url": "https://x/RET-12"}
+    client.project_briefs["p1"] = {"id": "p1", "name": "hermes-linear", "status": "Started",
+                                   "url": "https://x/p"}
+    real = store.mark_chat_context
+    monkeypatch.setattr(store, "mark_chat_context",
+                        lambda sid, keys: (order.append(("mark", sid, sorted(keys))),
+                                           real(sid, keys))[1])
+
+
+async def test_chat_turn_prepends_block_and_marks_after_admission(env, monkeypatch):
+    a, client, gw, store, order = env
+    _chat_context_env(client, store, order, monkeypatch)
+    d = chat_turn()
+    await a._enqueue_turn(d, human=True)
+    await a.wait_idle()
+    (ev,) = gw.events
+    assert ev.text == f"{C_BLOCK}\n\n{d.text}"
+    raw = "raw:" + hashlib.sha1(b'{"type":"doc","x":1}').hexdigest()[:12]
+    marks = [o for o in order if o[0] == "mark"]
+    assert marks == [("mark", C_SID, sorted(["issue:i1", "project:p1", raw]))]
+    handle = next(i for i, o in enumerate(order) if o[0] == "handle")
+    assert order.index(marks[0]) > handle  # marked only after the gateway admitted it
+    assert store.chat_context_shown(C_SID) == set(marks[0][2])
+    assert ("issues_brief", ["i1"]) in client.calls
+    assert ("projects_brief", ["p1"]) in client.calls
+    # The next turn shows nothing new: no block, no brief reads.
+    await complete(a, ev)
+    client.calls.clear()
+    d2 = chat_turn(f"{C_HEADER}\n\nagain", first_turn=False, activity_id="act-c2")
+    await a._enqueue_turn(d2, human=True)
+    await a.wait_idle()
+    assert gw.events[-1].text == d2.text
+    assert [c[0] for c in client.calls] == ["session_context"]
+
+
+async def test_chat_turn_not_admitted_marks_nothing(env, monkeypatch):
+    a, client, gw, store, order = env
+    _chat_context_env(client, store, order, monkeypatch)
+    gw.admit = False
+    await a._enqueue_turn(chat_turn(), human=True)
+    await a.wait_idle()
+    (ev,) = gw.events
+    assert ev.text.startswith(C_BLOCK)
+    assert [o for o in order if o[0] == "mark"] == []
+    assert store.chat_context_shown(C_SID) == set()
+
+
+@pytest.mark.parametrize("mode", ["error", "timeout"])
+async def test_chat_turn_context_query_fails(env, monkeypatch, caplog, mode):
+    from hermes_linear import constants
+    from hermes_linear.linear_client import LinearError
+
+    a, client, gw, store, order = env
+    _chat_context_env(client, store, order, monkeypatch)
+    if mode == "error":
+        client.context_error = LinearError("secret detail")
+    else:
+        monkeypatch.setattr(constants, "CHAT_CONTEXT_TIMEOUT_S", 0.05)
+        client.context_delay = 5.0
+    d = chat_turn()
+    with caplog.at_level(logging.WARNING, logger="hermes_linear"):
+        await a._enqueue_turn(d, human=True)
+        await a.wait_idle()
+    (ev,) = gw.events
+    assert ev.text == d.text
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "chat context" in r.getMessage()]
+    name = "LinearError" if mode == "error" else "TimeoutError"
+    assert warns == [f"linear: chat context read failed for session {C_SID}: {name}"]
+    assert "secret detail" not in caplog.text
+    assert a.turns.has_work(C_SID)  # the turn still started
+    assert [o for o in order if o[0] == "mark"] == []
+
+
+async def test_first_context_read_logs_info(env, monkeypatch, caplog):
+    a, client, gw, store, order = env
+    _chat_context_env(client, store, order, monkeypatch)
+    big = [{"type": "blob", "data": "a" * 30_000}]
+    meta = {"type": "chat"}
+    client.session_contexts[C_SID] = {"context": big, "sourceMetadata": meta}
+    with caplog.at_level(logging.INFO, logger="hermes_linear"):
+        await a._enqueue_turn(chat_turn(), human=True)
+        await a.wait_idle()
+    recs = [r for r in caplog.records if "first context read" in r.getMessage()]
+    assert len(recs) == 1 and recs[0].levelno == logging.INFO
+    msg = recs[0].getMessage()
+    assert msg.startswith(f"linear: chat session {C_SID} first context read; payload=")
+    payload = msg.split("payload=", 1)[1]
+    assert payload == json.dumps({"context": big, "sourceMetadata": meta}, default=str)[:20_000]
+    assert len(payload) == 20_000
+    # A later turn of the same session does not log it again.
+    await complete(a, gw.events[-1])
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="hermes_linear"):
+        await a._enqueue_turn(chat_turn(first_turn=False, activity_id="act-c2"), human=True)
+        await a.wait_idle()
+    assert not [r for r in caplog.records if "first context read" in r.getMessage()]

@@ -116,6 +116,7 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             build_source=lambda **kw: self.build_source(**kw), spawn=self._spawn,
             store=lambda: self._store, post_ack=self._post_ack, post_response=self._post_response,
             snapshot=lambda i: self.opener.snapshot(i),
+            linear=lambda: self._client,
             auto_start=lambda d, snap: self.opener.maybe_auto_start(d, snap),
             session_key_of=self._base_session_key, base_owns=self._base_owns,
             base_busy=lambda sk: sk in getattr(self, "_active_sessions", {}),
