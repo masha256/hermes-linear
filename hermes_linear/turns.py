@@ -337,14 +337,20 @@ class TurnEngine:
 
     async def _fetch_uploads(self, mid: str,
                              ups: tuple[Upload, ...]) -> tuple[list[Fetched], list[str]]:
-        """RET-311 §1.3: fetch the first ``MAX_TURN_UPLOADS`` of ``ups`` concurrently.
+        """RET-311 §1.3: fetch the first ``MAX_TURN_UPLOADS`` of ``ups`` concurrently, at most
+        ``UPLOAD_CONCURRENCY`` at a time (each download is buffered up to the media cap).
         Returns the fetched files in order and the turn's failure/overflow lines. Called
         after the ack wait, so a slow download never delays Linear's acknowledgement."""
         if not ups:
             return [], []
         batch = ups[:MAX_TURN_UPLOADS]
-        results = await asyncio.gather(*(self._fetch_upload(u) for u in batch),
-                                       return_exceptions=True)
+        gate = asyncio.Semaphore(uploads.UPLOAD_CONCURRENCY)
+
+        async def bounded(up: Upload) -> Fetched:
+            async with gate:
+                return await self._fetch_upload(up)
+
+        results = await asyncio.gather(*(bounded(u) for u in batch), return_exceptions=True)
         media: list[Fetched] = []
         notes: list[str] = []
         for up, res in zip(batch, results):

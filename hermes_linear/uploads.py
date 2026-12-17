@@ -32,6 +32,9 @@ log = logging.getLogger(__name__)
 UPLOAD_HOST = "uploads.linear.app"
 #: At most this many uploads are fetched for one turn (spec §1.3).
 MAX_TURN_UPLOADS = 10
+#: At most this many of a turn's uploads download at once: each is buffered in memory up to
+#: Hermes's inbound media cap (final review).
+UPLOAD_CONCURRENCY = 3
 #: Total timeout of one upload GET, body included (spec §1.2).
 UPLOAD_TIMEOUT_S = 60
 

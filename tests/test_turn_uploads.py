@@ -229,3 +229,24 @@ async def test_failure_lines_keep_upload_order():
     ev = await h.run([_up("a.pdf"), _up("b.pdf")])
     assert ev.text.startswith('[Linear file "a.pdf" not downloaded: bad]\n'
                               '[Linear file "b.pdf" not downloaded: unsupported file type]\n\n')
+
+
+async def test_fetches_bounded_but_concurrent():
+    """Final review: at most ``UPLOAD_CONCURRENCY`` downloads are in flight at once (each
+    buffers up to the cap), still more than one, and results keep upload order."""
+    assert uploads.UPLOAD_CONCURRENCY == 3
+    live = 0
+    peak = 0
+
+    async def fetch(up):
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.01)
+        live -= 1
+        return Fetched(path=f"/cache/{up.name}", name=up.name, mime="text/plain", size=1)
+
+    names = [f"f{i}.txt" for i in range(6)]
+    ev = await Harness(fetch).run([_up(n) for n in names])
+    assert peak == 3
+    assert ev.media_filenames == names

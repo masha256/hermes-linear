@@ -123,7 +123,8 @@ The token is never put on any request but these; it never appears in logs or res
 ### 1.3 Giving them to the turn
 
 In `TurnEngine._hand_off`, before building the `MessageEvent`: fetch `d.uploads[:MAX_TURN_UPLOADS]`
-(`MAX_TURN_UPLOADS = 10`) concurrently. Each `Fetched` appends to `media_urls` (path),
+(`MAX_TURN_UPLOADS = 10`) concurrently, at most `UPLOAD_CONCURRENCY = 3` at a time (final
+review: each download is buffered up to the cap). Each `Fetched` appends to `media_urls` (path),
 `media_types` (mime) and `media_filenames` (display name). Each `Failed` adds one line to the
 turn text, above the body: `[Linear file "<name>" not downloaded: <reason>]`. Uploads past the
 tenth add `[<n> more Linear files not downloaded: at most 10 per message]`. The
