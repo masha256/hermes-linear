@@ -12,9 +12,12 @@ import logging
 import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 import aiohttp
+from gateway.platforms.base import read_httpx_body_with_limit
 
+from . import uploads as _uploads
 from .constants import PLUGIN_VERSION, TOKEN_RENEW_MARGIN_S, UPLOAD_PUT_TIMEOUT_S, WRITE_RETRIES
 
 log = logging.getLogger(__name__)
@@ -487,6 +490,7 @@ class LinearClient:
         client_secret: Callable[[], str],
         *,
         base_url: str = "https://api.linear.app",
+        upload_base: str = "https://uploads.linear.app",
         session: aiohttp.ClientSession | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
@@ -494,6 +498,7 @@ class LinearClient:
         self._client_id = client_id
         self._client_secret = client_secret
         self._base = base_url.rstrip("/")
+        self._upload_base = upload_base.rstrip("/")
         self._session = session
         self._own_session = session is None
         self._clock = clock
@@ -1086,6 +1091,60 @@ class LinearClient:
         if not 200 <= status < 300:
             raise UploadError(status)
         return str(up["assetUrl"])
+
+    async def _get_upload(self, url: str, token: str) -> tuple[int, bytes, str | None, str | None]:
+        try:
+            async with self._http().get(
+                url,
+                headers={"Authorization": f"Bearer {token}", "User-Agent": self._ua()},
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=_uploads.UPLOAD_TIMEOUT_S),
+            ) as resp:
+                if resp.status != 200:
+                    return resp.status, b"", None, None
+                try:
+                    data = await read_httpx_body_with_limit(
+                        resp, media_type="Linear upload", body=resp.content.iter_chunked(65536))
+                except ValueError:
+                    raise _uploads.too_large() from None
+                ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                disp = resp.content_disposition
+                return 200, data, ctype or None, (disp.filename if disp else None) or None
+        except asyncio.TimeoutError:
+            raise _uploads.UploadError("DOWNLOAD_FAILED", "timed out") from None
+        except aiohttp.ClientError as exc:
+            raise _uploads.UploadError("DOWNLOAD_FAILED",
+                                       f"network error ({type(exc).__name__})") from None
+
+    async def fetch_upload(self, url: str) -> tuple[bytes, str | None, str | None]:
+        """GET an ``uploads.linear.app`` file with the app token (RET-311 spec §1.2):
+        ``(data, content type without parameters, content-disposition file name)``.
+
+        The URL's path (never its query: the webhook's ``signature``) is requested from
+        ``upload_base`` with the bearer token, renewed once on 401 as ``gql`` does, no
+        redirects followed and a total ``UPLOAD_TIMEOUT_S``; the body is read under Hermes's
+        inbound media cap. Raises ``uploads.UploadError`` (``BAD_URL``, ``TOO_LARGE``,
+        ``DOWNLOAD_FAILED`` with ``HTTP <status>`` for any non-200, a 3xx included)."""
+        if not _uploads.is_upload_url(url):
+            raise _uploads.UploadError("BAD_URL", f"not a {_uploads.UPLOAD_HOST} URL")
+        target = self._upload_base + urlsplit(url).path
+        renewed = False
+        while True:
+            try:
+                tok = await self.token()
+            except LinearError as exc:
+                raise _uploads.UploadError("DOWNLOAD_FAILED", str(exc)) from None
+            status, data, ctype, filename = await self._get_upload(target, tok)
+            if status == 401 and not renewed:
+                renewed = True
+                try:
+                    await self._renew_after_401(tok)
+                except LinearError as exc:
+                    raise _uploads.UploadError("DOWNLOAD_FAILED", str(exc)) from None
+                continue
+            if status != 200:
+                raise _uploads.UploadError("DOWNLOAD_FAILED", f"HTTP {status}")
+            return data, ctype, filename
 
     @staticmethod
     def _attachment(data: dict, field: str) -> dict:

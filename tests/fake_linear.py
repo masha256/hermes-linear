@@ -23,11 +23,19 @@ Uploads: ``PUT /upload/{name}`` stands in for the signed storage URL that
 ``fileUpload`` returns. It records the raw bytes in ``Call.body`` and answers
 ``upload_status`` (default 200); ``upload_calls()`` lists those requests.
 
+Downloads: ``GET /uploads/{tail}`` stands in for ``uploads.linear.app`` (build the client with
+``upload_base=f"{fake.url}/uploads"``). ``uploads[tail]`` is a ``Resp`` (``body`` raw bytes,
+``delay`` seconds before answering) or ``(body, headers)`` for a 200; an unknown tail is 404.
+Like Linear, a request without a bearer token, or with one in ``reject_tokens``, is 401.
+The body is sent chunked unless the headers set ``Content-Length``. ``download_calls()`` lists
+those requests.
+
 Every request is appended to ``calls`` as a ``Call``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -43,6 +51,7 @@ class Resp:
     status: int = 200
     body: Any = None
     headers: dict = field(default_factory=dict)
+    delay: float = 0.0
 
 
 @dataclass
@@ -79,11 +88,13 @@ class FakeLinear:
         self.reject_tokens: set[str] = set()
         self.expires_in = 2_591_999
         self.upload_status = 200
+        self.uploads: dict[str, Resp | tuple[bytes, dict]] = {}
         self._issued = 0
         app = web.Application()
         app.router.add_post("/oauth/token", self._token)
         app.router.add_post("/graphql", self._graphql)
         app.router.add_put("/upload/{name}", self._upload)
+        app.router.add_get("/uploads/{tail:.*}", self._download)
         self.server = TestServer(app, host="127.0.0.1")
 
     # -- control -------------------------------------------------------
@@ -108,6 +119,9 @@ class FakeLinear:
 
     def upload_calls(self) -> list[Call]:
         return [c for c in self.calls if c.path.startswith("/upload/")]
+
+    def download_calls(self) -> list[Call]:
+        return [c for c in self.calls if c.path.startswith("/uploads/")]
 
     # -- handlers ------------------------------------------------------
     @staticmethod
@@ -137,6 +151,27 @@ class FakeLinear:
         body = await request.read()
         self.calls.append(Call(request.method, request.path, dict(request.headers), body=body))
         return web.Response(status=self.upload_status)
+
+    async def _download(self, request: web.Request) -> web.StreamResponse:
+        self.calls.append(Call(request.method, request.path_qs, dict(request.headers)))
+        bearer = self.calls[-1].bearer
+        if bearer is None or bearer in self.reject_tokens:
+            return web.Response(status=401)
+        resp = self.uploads.get(request.match_info["tail"])
+        if resp is None:
+            return web.Response(status=404)
+        if not isinstance(resp, Resp):
+            resp = Resp(200, resp[0], resp[1])
+        if resp.delay:
+            await asyncio.sleep(resp.delay)
+        out = web.StreamResponse(status=resp.status, headers=resp.headers)
+        if not any(k.lower() == "content-length" for k in resp.headers):
+            out.enable_chunked_encoding()
+        await out.prepare(request)
+        if resp.body:
+            await out.write(resp.body)
+        await out.write_eof()
+        return out
 
     async def _graphql(self, request: web.Request) -> web.Response:
         body = await request.json()
