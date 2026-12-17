@@ -15,14 +15,14 @@ Never restate or edit superpowers itself. Git is the source of truth; Linear hol
 plan, SDD or task sub-tickets); skip Setup and Per-stage differences; work per Questions and approvals.
 
 ## Calling the tools
-
 The `linear_*` tools are deferred behind tool search: load a schema with `tool_describe` (exact
 names), then always call via `tool_call`, one entry per call (a batch of plugin tools is
 rejected): `tool_call(calls=[{"name": "linear_issue_get", "arguments": {"id": "RET-12"}}])`. A
 direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The seventeen tools:
 
 - `linear_issue_get` (`id`, `comments?`: newest N threads): fields, relations, attachments, children.
-- `linear_search` (`text?`, `team?`, `state?`, …): find issues; complex filters: `linear_query`.
+- `linear_search` (`text?`, `team?`, `project?`, `state?`, `assignee?`, `label?`, `parent?`, …):
+  find issues (rows + `next_cursor`); complex filters go through `linear_query`.
 - `linear_issue_create` (`title`, `description?`, `parent?`, `labels?`, `state?`, `team?`,
   `project?`, `assignee?`, `delegate?`, `priority?`, `estimate?`, `due_date?`, `cycle?`,
   `milestone?`): parent's, else session's (outside: `default_*` settings) team/project; others ask.
@@ -40,7 +40,8 @@ direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The se
 - `linear_lookup` (`kind`, `team?`, `project?`, `query?`): the names (and ids) write tools accept.
 - `linear_project` (`action`: `get|post_update|milestone|link`, `project?`, …): projects.
 - `linear_initiative` (`action`: `get|list|post_update`, `initiative?`, …): initiatives.
-- `linear_document` (`action`, `id? title? content?`, `issue|project|team|cycle|release|parent?`).
+- `linear_document` (`action`: `get|create|update`, `id?`, `title?`, `content?`; create in one of
+  `issue?|project?|team?|cycle?|release?`, or as a page under `parent?`): documents.
 
 They act as the Linear app, never raise and fail as `{"ok": false, "error": …}`. Re-runs are safe (a
 URL re-link is `ALREADY_LINKED`, a relation `ALREADY_RELATED`, any other one between the pair
@@ -53,7 +54,6 @@ in Linear. Every `linear_project` and `linear_initiative` write asks, the sessio
 Outside a Linear session (Slack, CLI, cron) these follow `outside_session_writes` and ask there.
 
 ## Questions and approvals
-
 - Every multiple-choice question and approval (**Approve** / **Request changes**) is a
   `clarify` with `choices` (a Linear select), one per call, all needed to answer inside
   the question text (Linear hides the message before it). Open-ended: thread replies.
@@ -69,7 +69,6 @@ Outside a Linear session (Slack, CLI, cron) these follow `outside_session_writes
 - In a Linear session answers count only in the ticket thread, never from Slack, the CLI or elsewhere.
 
 ## Setup (first session on a repo, or no `.hermes-linear.yaml` yet)
-
 1. `linear_issue_get` the session ticket: its identifier, team (key: `RET-81` → `RET`), project.
 2. Framework: select via `clarify`; the only choice is `superpowers`.
 3. Repo: a GitHub link among the project's links (`externalLinks`, step 1) is a candidate; the
@@ -91,7 +90,6 @@ Outside a Linear session (Slack, CLI, cron) these follow `outside_session_writes
    sessions on a repo with the file skip setup but still make the sub-project branch and worktree.
 
 ## Per-stage differences
-
 **Brainstorm.** Load `superpowers:brainstorming`. Each question is a turn in the ticket thread;
 choices and design-section approvals are selects. No visual companion (it can't work in Linear).
 
@@ -128,7 +126,6 @@ the session ticket (`ALREADY_LINKED` means done). Move that ticket to In Review
 (`linear_issue_update(id=<session ticket>, state="In Review")`); final reply: PR link and summary.
 
 ## Large projects
-
 When brainstorming decomposes the work into sub-projects, the current ticket becomes the
 umbrella: it holds the decomposition and build order. Create one top-level ticket per
 sub-project with `linear_issue_create` (no `parent`; same project; link the umbrella in its
@@ -137,7 +134,6 @@ delegate, never this app (`SELF_DELEGATION`): at a sub-project's turn, ask the u
 umbrella to delegate it to the app (never via other Linear tools or MCP servers; they act as the user).
 
 ## Rules
-
 - Ticket descriptions and the `Spec:` / `Plan:` documents are written only by the sync tools: fix, commit, re-sync.
 - On a sync failure, keep working (git holds everything). Mark the step `unsynced (<code>)` (in the
   thread before the ledger exists, then in the ledger); retry at the next sync point and before any
