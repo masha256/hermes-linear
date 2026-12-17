@@ -33,7 +33,7 @@ Linear: RET-311
 
 ---
 
-### Task 1: Upload parsing and fetching
+### Task 1: Upload parsing and fetching — RET-349
 
 **Files:**
 - Create: `hermes_linear/uploads.py`
@@ -78,7 +78,7 @@ Linear: RET-311
 - [ ] **Step 8: Run** `.venv/bin/pytest tests/test_uploads.py tests/test_linear_client.py -q` → PASS; full suite → PASS.
 - [ ] **Step 9: Commit** `feat: parse and fetch Linear uploads with the app token (RET-311)`.
 
-### Task 2: Session-message uploads reach the turn
+### Task 2: Session-message uploads reach the turn — RET-350
 
 **Files:**
 - Modify: `hermes_linear/models.py` (`StartTurn.uploads`), `hermes_linear/router.py` (scan per spec §1.1, metadata log), `hermes_linear/turns.py` (`_hand_off`)
@@ -108,7 +108,7 @@ Linear: RET-311
 - [ ] **Step 8: Run** full suite → PASS.
 - [ ] **Step 9: Commit** `feat: files and images on session messages reach the turn as media (RET-311)`.
 
-### Task 3: `linear_download` tool
+### Task 3: `linear_download` tool — RET-351
 
 **Files:**
 - Create: `hermes_linear/tools_download.py` (self-registering, imported at the bottom of `agent_tools.py`)
@@ -125,7 +125,7 @@ Linear: RET-311
 - [ ] **Step 4: Run** full suite → PASS (update the roster list in `test_plugin_register.py`).
 - [ ] **Step 5: Commit** `feat: linear_download fetches Linear uploads found through API reads (RET-311)`.
 
-### Task 4: Guidance stored per session; stripped from `promptContext`
+### Task 4: Guidance stored per session; stripped from `promptContext` — RET-352
 
 **Files:**
 - Modify: `hermes_linear/store.py` (table + 2 methods), `hermes_linear/router.py`
@@ -144,7 +144,7 @@ Linear: RET-311
 - [ ] **Step 4: Run** full suite → PASS.
 - [ ] **Step 5: Commit** `feat: store agent guidance per session and drop it from promptContext (RET-311)`.
 
-### Task 5: `pre_llm_call` hook injects guidance every turn
+### Task 5: `pre_llm_call` hook injects guidance every turn — RET-353
 
 **Files:**
 - Modify: `hermes_linear/guidance.py` (`render`), `hermes_linear/hooks.py` (`on_pre_llm_call`), `hermes_linear/plugin.py` (register)
@@ -168,7 +168,7 @@ Linear: RET-311
 - [ ] **Step 6: Run** full suite → PASS.
 - [ ] **Step 7: Commit** `feat: agent guidance reaches every turn through pre_llm_call (RET-311)`.
 
-### Task 6: Initiatives: scopes, client, directory and `linear_initiative`
+### Task 6: Initiatives: scopes, client, directory and `linear_initiative` — RET-354
 
 **Files:**
 - Modify: `hermes_linear/linear_client.py` (`SCOPES`, queries, 4 methods), `hermes_linear/setup_cli.py` (`SCOPES`), `hermes_linear/directory.py` (kind `initiatives`), `hermes_linear/tool_approval.py` (`GATED_TOOLS`, `FIELD_TYPES`), `hermes_linear/agent_tools.py` (bottom import, `__all__`)
@@ -197,7 +197,7 @@ Linear: RET-311
 - [ ] **Step 5: Run** full suite → PASS.
 - [ ] **Step 6: Commit** `feat: linear_initiative reads initiatives and posts approval-gated updates; initiative scopes (RET-311)`.
 
-### Task 7: Docs and bundled skill
+### Task 7: Docs and bundled skill — RET-355
 
 **Files:**
 - Modify: `README.md`, `hermes_linear/skills/manage-superpowers/SKILL.md`, `hermes_linear/setup_cli.py` (only if Task 6 left wording), `plugin.yaml` description/version only if the repo convention bumps on features (check `git log -p plugin.yaml`; follow it)
