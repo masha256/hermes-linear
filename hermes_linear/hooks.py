@@ -33,6 +33,10 @@ returns Hermes's ``approve`` directive, and ``post_tool_call`` disarms it. A den
 leaves Hermes's own block result: Hermes does not run ``transform_tool_result`` for pre-hook
 blocks (Ruling R9). Every failure gives None: without a directive the handler just refuses
 again with ``APPROVAL_REQUIRED``.
+
+``pre_llm_call`` (RET-311 spec §3.3) also answers synchronously from the store: the turn row
+gives the agent session, whose stored Linear guidance becomes the ``<linear-guidance>`` block
+core appends to every turn's user message.
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ from typing import Any
 from gateway.session_context import get_session_env
 
 from . import adapter as adapter_mod
+from . import guidance as guidance_mod
 from . import tool_approval
 from .questions import APPROVAL_PENDING_TEXT, PENDING_NOTICE
 
@@ -244,6 +249,50 @@ def on_post_tool_call(tool_name: str, args: Any = None, result: Any = None, task
     except Exception as exc:  # noqa: BLE001
         log.debug("linear: post_tool_call disarm failed: %s", type(exc).__name__)
     return None
+
+
+# --------------------------------------------------- pre_llm_call (RET-311 spec §3.3)
+
+
+def _guidance_turn(env: dict) -> tuple | None:
+    """``(store, agent_session_id)`` of this turn: the turn row for the bound message id in
+    any live adapter's store, else the latest turn of the bound chat/thread."""
+    stores = [s for ad in list(adapter_mod.ADAPTERS.values())
+              if (s := getattr(ad, "_store", None)) is not None]
+    mid, chat = env.get("message_id"), env.get("chat_id")
+    if mid:
+        for store in stores:
+            row = store.turn(mid)
+            if row is not None:
+                return store, row.agent_session_id
+    if chat:
+        for store in stores:
+            row = store.latest_turn_for_chat(chat, env.get("thread_id"))
+            if row is not None:
+                return store, row.agent_session_id
+    return None
+
+
+def on_pre_llm_call(**kw: Any) -> dict | None:
+    """``{"context": <linear-guidance block>}`` for a Linear turn whose agent session has
+    guidance stored, else None (spec §3.3). Core appends the context to this turn's user
+    message, so the guidance survives compression.
+
+    Runs synchronously on the agent's thread with the gateway session ContextVars bound
+    (``_set_session_env`` before the turn, ``copy_context`` into the executor and the hook
+    worker), like the tool hooks. Store reads only: no network, no loop hop. Any failure
+    gives None."""
+    try:
+        env = _session(kw)
+        found = _guidance_turn(env) if env is not None else None
+        if found is None:
+            return None
+        store, sid = found
+        block = guidance_mod.render(store.guidance(sid) or [])
+        return {"context": block} if block else None
+    except Exception as exc:  # noqa: BLE001 - a hook must never break a turn
+        log.debug("linear: pre_llm_call hook failed: %s", type(exc).__name__)
+        return None
 
 
 # --------------------------------------------------- transform_tool_result (RET-94 spec §3)

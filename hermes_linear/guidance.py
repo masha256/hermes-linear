@@ -9,7 +9,8 @@ into the rules the store keeps per agent session (§3.1, §3.2):
 "parent_id": str | None}``
 
 Rules with an empty body are dropped; anything that is not a list normalises to ``[]``.
-This module imports nothing from Hermes.
+``render`` turns stored rules into the ``<linear-guidance>`` block the ``pre_llm_call`` hook
+injects into every turn (§3.3). This module imports nothing from Hermes.
 """
 
 from __future__ import annotations
@@ -48,4 +49,78 @@ def normalise(raw: Any) -> list[dict]:
     return [r for r in map(_rule, raw) if r is not None]
 
 
-__all__ = ["normalise"]
+# ------------------------------------------------------------------ render (spec §3.3)
+
+GUIDANCE_MAX = 8_000
+_OPEN = "<linear-guidance>"
+_CLOSE = "</linear-guidance>"
+_INTRO = ("Guidance configured in Linear for this agent. Team guidance outranks workspace "
+          "guidance.")
+_TRUNCATED = "[guidance truncated]"
+
+
+def _body(rule: Any) -> str | None:
+    if not isinstance(rule, dict) or not isinstance(rule.get("body"), str):
+        return None
+    return rule["body"].strip() or None
+
+
+def _nearest_first(teams: list[dict]) -> list[dict]:
+    """Team rules with each team placed before its listed parent; otherwise Linear's order.
+
+    Walking Linear's order, a rule is emitted only after the rules of its listed child teams
+    (recursively), so a child moves just ahead of its parent and nothing else moves. A
+    ``parentId`` cycle is cut where it closes."""
+    out: list[int] = []
+    done: set[int] = set()
+
+    def emit(i: int, path: frozenset) -> None:
+        if i in done or i in path:
+            return
+        tid = teams[i].get("team_id")
+        if tid:
+            for j, t in enumerate(teams):
+                if j != i and t.get("parent_id") == tid:
+                    emit(j, path | {i})
+        if i not in done:
+            done.add(i)
+            out.append(i)
+
+    for i in range(len(teams)):
+        emit(i, frozenset())
+    return [teams[i] for i in out]
+
+
+def _section(rule: dict, body: str) -> str:
+    if rule.get("origin") == "team":
+        name = rule.get("team")
+        return f"## Team: {name}\n{body}" if name else f"## Team\n{body}"
+    return f"## Workspace\n{body}"
+
+
+def render(rules: Any) -> str | None:
+    """The ``<linear-guidance>`` block for the stored rules (spec §3.3), or None for none.
+
+    Team rules first, nearest team first, then workspace rules; rules with an empty body are
+    skipped. Capped at ``GUIDANCE_MAX`` chars, marker included: whole rules are kept from the
+    top and a cut block ends with ``[guidance truncated]`` before the closing tag."""
+    kept = [r for r in rules or [] if _body(r) is not None]
+    if not kept:
+        return None
+    teams = _nearest_first([r for r in kept if r.get("origin") == "team"])
+    rest = [r for r in kept if r.get("origin") != "team"]
+    pieces = [f"\n{_section(r, _body(r) or '')}\n" for r in teams + rest]
+    head = f"{_OPEN}\n{_INTRO}\n"
+    block = head + "".join(pieces) + _CLOSE
+    if len(block) <= GUIDANCE_MAX:
+        return block
+    cut_tail = f"\n{_TRUNCATED}\n{_CLOSE}"
+    out = head
+    for piece in pieces:
+        if len(out) + len(piece) + len(cut_tail) > GUIDANCE_MAX:
+            break
+        out += piece
+    return out + cut_tail
+
+
+__all__ = ["GUIDANCE_MAX", "normalise", "render"]

@@ -190,6 +190,7 @@ def register(ctx) -> None:
     ctx.register_hook("pre_tool_call", hooks.on_pre_tool_call)
     ctx.register_hook("post_tool_call", hooks.on_post_tool_call)
     ctx.register_hook("transform_tool_result", hooks.on_transform_tool_result)
+    ctx.register_hook("pre_llm_call", hooks.on_pre_llm_call)
     ctx.register_cli_command(
         "linear",
         "Linear channel: setup, status, test",

@@ -215,6 +215,35 @@ def test_hooks_registered(ctx):
     assert ("post_tool_call", hooks.on_post_tool_call) in ctx.hooks
 
 
+def test_plugin_registers_pre_llm_call(ctx, monkeypatch):
+    """Registered, and Hermes's real dispatch passes the hook's ``{"context"}`` through."""
+    from types import SimpleNamespace
+
+    from hermes_cli.plugins import PluginManager
+
+    from hermes_linear import adapter as adapter_mod
+    from hermes_linear import guidance
+
+    assert ("pre_llm_call", hooks.on_pre_llm_call) in ctx.hooks
+    rules = [{"body": "Be terse", "origin": "workspace", "team": None, "team_id": None,
+              "parent_id": None}]
+    store = Store.open(None)
+    store.record_turn("mid-1", "sess-1", "chat-1", None)
+    store.set_guidance("sess-1", rules)
+    monkeypatch.setattr(adapter_mod, "ADAPTERS", {"neo": SimpleNamespace(_store=store)})
+    env = {"HERMES_SESSION_PLATFORM": "linear", "HERMES_SESSION_MESSAGE_ID": "mid-1",
+           "HERMES_SESSION_CHAT_ID": "chat-1"}
+    monkeypatch.setattr(hooks, "get_session_env", lambda name, default="": env.get(name, default))
+    pm = PluginManager()
+    # Known coupling: writes Hermes's private PluginManager._hooks (see the transform test).
+    for name, cb in ctx.hooks:
+        pm._hooks.setdefault(name, []).append(cb)
+    out = pm.invoke_hook("pre_llm_call", session_id="s", task_id="t", turn_id="u",
+                         user_message="hi", conversation_history=[], is_first_turn=True,
+                         model="m", platform="linear", parent_session_id="", sender_id="x")
+    assert out == [{"context": guidance.render(rules)}]
+
+
 def test_plugin_registers_transform_hook(ctx, monkeypatch):
     """Registered, and Hermes's real dispatch returns the hook's rewritten result."""
     from types import SimpleNamespace
@@ -363,13 +392,14 @@ def test_import_order_fresh_interpreter(first):
     assert proc.stdout.split() == [roster, roster] + ["True"] * 6
 
 
-def test_manifest_declares_every_tool():
+def test_manifest_declares_every_tool(ctx):
     import yaml
 
     manifest = yaml.safe_load((REPO_ROOT / "plugin.yaml").read_text())
     assert manifest["provides_tools"] == TOOL_NAMES
     assert manifest["provides_hooks"] == ["pre_tool_call", "post_tool_call",
-                                         "transform_tool_result"]
+                                         "transform_tool_result", "pre_llm_call"]
+    assert manifest["provides_hooks"] == [name for name, _ in ctx.hooks]
 
 
 def test_skill_registered(ctx):
