@@ -12,8 +12,9 @@
   Hermes's inbound media cap) and caches it through Hermes's media cache. Every failure is an
   ``UploadError`` whose ``reason`` is the text of the turn's failure line.
 
-The parser does no I/O. This module never imports ``linear_client`` (which imports
-``UploadError`` from here); ``fetch`` takes the client as an argument.
+The parser does no I/O. This module never imports ``linear_client`` (which imports this
+module for ``UploadError``, the URL checks and the size limits); ``fetch`` takes the client
+as an argument.
 """
 
 from __future__ import annotations

@@ -1,7 +1,8 @@
 """Async Linear GraphQL client using OAuth client-credentials app tokens.
 
-Self-contained (aiohttp + stdlib only; no Hermes imports). Never logs or
-embeds tokens/secrets in exceptions.
+aiohttp + stdlib, plus Hermes's ``gateway.platforms.base`` (the inbound media cap reader for
+upload downloads) and this plugin's ``uploads`` module (upload URL checks, timeout, size
+errors). Never logs or embeds tokens/secrets in exceptions.
 """
 
 from __future__ import annotations

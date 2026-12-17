@@ -521,6 +521,7 @@ Everything the plugin does outside Hermes itself, for a quick review before you 
 - Customers and project-level agent sessions are not handled. Initiatives are readable and updatable (`linear_initiative`); initiative documents are readable but not created.
 - Document activity reaches only the delegated ticket the document is on and the delegated ticket the agent made it from. A document @mention from an allowed user gets a reply, not a session, and an @mention typed in a document's body isn't seen.
 - Only the message sent to the agent has its files downloaded automatically. Files in descriptions, comments and documents stay links until the agent fetches them with `linear_download`; issue attachments are listed by `linear_issue_get` (and can be added with `linear_attach`).
+- `linear_download` returns a path on the gateway host; with a docker/ssh/modal terminal backend the agent may not be able to open it.
 - It needs the default `plugins.isolation: in_process`. Under `plugins.isolation: host` Hermes doesn't load it, because gateway platform adapters must run in the Hermes process.
 
 ## Development
