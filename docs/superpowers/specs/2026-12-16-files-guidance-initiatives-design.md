@@ -205,8 +205,10 @@ Guidance configured in Linear for this agent. Team guidance outranks workspace g
 
 Ordering: team rules first, nearest team first (a team whose `parent_id` is another listed
 team's `team_id` comes before that parent; otherwise Linear's order), then workspace rules.
-Capped at `GUIDANCE_MAX = 8_000` chars (the cut keeps whole rules from the top and ends with
-`[guidance truncated]`).
+Capped at `GUIDANCE_MAX = 8_000` chars (the cut keeps whole rules from the top, cuts the
+first rule that does not fit to the remaining room, drops the rest and ends with
+`[guidance truncated]`; amended in the final review so one long rule can't silence all
+guidance).
 
 Verify in T-guidance (first step, reading core's dispatch path): `pre_llm_call` fires on the
 agent's thread with the gateway session ContextVars bound, as the tool hooks do. If not, fall

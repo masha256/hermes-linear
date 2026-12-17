@@ -115,19 +115,39 @@ def test_render_none_for_no_rules():
     assert guidance.render(None) is None
 
 
-def test_cap_keeps_whole_rules():
+def test_cap_keeps_whole_rules_then_head_of_next():
     bodies = [f"rule {i} " + "x" * 1_500 for i in range(10)]
     out = guidance.render([_ws(b) for b in bodies])
     marker = "[guidance truncated]"
     assert guidance.GUIDANCE_MAX == 8_000
-    assert len(out) <= guidance.GUIDANCE_MAX + len(marker)
+    assert len(out) <= guidance.GUIDANCE_MAX
     assert out.endswith(f"{marker}\n</linear-guidance>")
     kept = [b for b in bodies if b in out]
     assert 0 < len(kept) < len(bodies)
     assert kept == bodies[:len(kept)]  # whole rules, from the top
-    for i in range(len(kept), len(bodies)):
-        assert f"rule {i} " not in out  # no partial rule
-    assert out.count("## Workspace") == len(kept)
+    cut = len(kept)
+    assert f"rule {cut} " in out  # the next rule's head
+    for i in range(cut + 1, len(bodies)):
+        assert f"rule {i} " not in out  # nothing after the cut rule
+    assert out.count("## Workspace") == cut + 1
+
+
+def test_cap_single_oversized_rule_keeps_its_head():
+    body = "\n".join(f"line {i} " + "y" * 60 for i in range(200))  # ~14 KB
+    out = guidance.render([_ws(body)])
+    assert len(out) <= guidance.GUIDANCE_MAX
+    assert out.endswith("[guidance truncated]\n</linear-guidance>")
+    assert "## Workspace\nline 0 " in out
+    assert len(out) > guidance.GUIDANCE_MAX - 200  # the budget is used, not dropped
+
+
+def test_cap_small_team_then_huge_workspace():
+    out = guidance.render([_ws("w" * 9_000), _team("t" * 100, "A", "t-a")])
+    assert len(out) <= guidance.GUIDANCE_MAX
+    assert "## Team: A\n" + "t" * 100 + "\n" in out  # team rule whole
+    assert "## Workspace\nwww" in out  # workspace head
+    assert out.index("## Team: A") < out.index("## Workspace")
+    assert out.endswith("[guidance truncated]\n</linear-guidance>")
 
 
 def test_cap_not_marked_when_it_fits():

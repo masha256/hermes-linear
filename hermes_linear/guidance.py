@@ -57,6 +57,8 @@ _CLOSE = "</linear-guidance>"
 _INTRO = ("Guidance configured in Linear for this agent. Team guidance outranks workspace "
           "guidance.")
 _TRUNCATED = "[guidance truncated]"
+#: A cut rule backs off to a word/line boundary only this far; past it, a hard cut.
+_CUT_BACKOFF = 200
 
 
 def _body(rule: Any) -> str | None:
@@ -103,7 +105,9 @@ def render(rules: Any) -> str | None:
 
     Team rules first, nearest team first, then workspace rules; rules with an empty body are
     skipped. Capped at ``GUIDANCE_MAX`` chars, marker included: whole rules are kept from the
-    top and a cut block ends with ``[guidance truncated]`` before the closing tag."""
+    top, the first rule that does not fit is cut to the remaining room (at a nearby word or
+    line boundary, else hard), later rules are dropped, and a cut block
+    ends with ``[guidance truncated]`` before the closing tag."""
     kept = [r for r in rules or [] if _body(r) is not None]
     if not kept:
         return None
@@ -117,10 +121,27 @@ def render(rules: Any) -> str | None:
     cut_tail = f"\n{_TRUNCATED}\n{_CLOSE}"
     out = head
     for piece in pieces:
-        if len(out) + len(piece) + len(cut_tail) > GUIDANCE_MAX:
-            break
-        out += piece
+        if len(out) + len(piece) + len(cut_tail) <= GUIDANCE_MAX:
+            out += piece
+            continue
+        out += _cut(piece, GUIDANCE_MAX - len(out) - len(cut_tail))
+        break
     return out + cut_tail
+
+
+def _cut(piece: str, room: int) -> str:
+    """The head of ``piece`` (``"\\n## <section>\\n<body>\\n"``) in ``room`` chars, ending in a
+    newline: cut at the last whitespace within ``_CUT_BACKOFF`` chars of the end (and past
+    the section line), else hard. ``""`` when not even the section line and one char of
+    body fit."""
+    title_end = piece.index("\n", 1) + 1  # past the "## …" line
+    if room - 1 <= title_end:
+        return ""
+    head = piece[:room - 1]
+    stop = max(head.rfind("\n"), head.rfind(" "))
+    if stop > max(title_end, len(head) - _CUT_BACKOFF):
+        head = head[:stop]
+    return head.rstrip() + "\n"
 
 
 __all__ = ["GUIDANCE_MAX", "normalise", "render"]
