@@ -70,9 +70,24 @@ class UploadError(Exception):
         self.reason = reason or code
 
 
+_MIB = 1_048_576
+
+
 def _mb(n: int) -> str:
-    """``n`` bytes for a failure line: whole MB, or bytes under 1 MB."""
-    return f"{n / 1_000_000:.0f} MB" if n >= 1_000_000 else f"{n} bytes"
+    """``n`` bytes for a failure line: whole MB (MiB, as Hermes's cap is set), or bytes
+    under 1 MB."""
+    return f"{n / _MIB:.0f} MB" if n >= _MIB else f"{n} bytes"
+
+
+def declared_over_cap(headers: Any) -> int | None:
+    """The response's ``Content-Length`` when it parses and exceeds the inbound media cap
+    (so a read refused on the declared size names it), else None."""
+    try:
+        declared = int(headers.get("Content-Length") or "")
+    except (TypeError, ValueError):
+        return None
+    cap = get_inbound_media_max_bytes()
+    return declared if cap and declared > cap else None
 
 
 def too_large(size: int | None = None) -> UploadError:

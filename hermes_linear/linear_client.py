@@ -1150,7 +1150,7 @@ class LinearClient:
                     data = await read_httpx_body_with_limit(
                         resp, media_type="Linear upload", body=resp.content.iter_chunked(65536))
                 except ValueError:
-                    raise _uploads.too_large() from None
+                    raise _uploads.too_large(_uploads.declared_over_cap(resp.headers)) from None
                 ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 disp = resp.content_disposition
                 return 200, data, ctype or None, (disp.filename if disp else None) or None

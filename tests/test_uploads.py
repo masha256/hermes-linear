@@ -235,9 +235,9 @@ async def test_fetch_size_precheck(fake, client, cached, monkeypatch):
 
 
 async def test_fetch_size_reason_in_mb(fake, client, cached, monkeypatch):
-    _cap(monkeypatch, 128_000_000)
-    err = await _fails(client, Upload(url="https://uploads.linear.app/o/a/b", size=300_000_000),
-                       "TOO_LARGE")
+    _cap(monkeypatch, 128 * 1024 * 1024)
+    err = await _fails(client, Upload(url="https://uploads.linear.app/o/a/b",
+                                      size=300 * 1024 * 1024), "TOO_LARGE")
     assert err.reason == "too large (300 MB > 128 MB)"
 
 
@@ -259,7 +259,8 @@ async def test_fetch_cap_during_read(fake, client, cached, monkeypatch):
 async def test_fetch_cap_on_declared_length(fake, client, cached, monkeypatch):
     _cap(monkeypatch, 100)
     fake.uploads["o/a/b"] = (b"x" * 300, {"Content-Length": "300"})
-    await _fails(client, Upload(url="https://uploads.linear.app/o/a/b"), "TOO_LARGE")
+    err = await _fails(client, Upload(url="https://uploads.linear.app/o/a/b"), "TOO_LARGE")
+    assert err.reason == "too large (300 bytes > 100 bytes)"
 
 
 async def test_fetch_name_fallbacks(fake, client, cached):
