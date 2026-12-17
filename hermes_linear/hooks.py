@@ -161,6 +161,7 @@ def _session(kw: dict) -> dict | None:
         "chat_id": get_session_env("HERMES_SESSION_CHAT_ID") or None,
         "thread_id": get_session_env("HERMES_SESSION_THREAD_ID") or None,
         "session_id": kw.get("session_id") or get_session_env("HERMES_SESSION_ID") or None,
+        "profile": get_session_env("HERMES_SESSION_PROFILE") or None,
     }
 
 
@@ -256,9 +257,15 @@ def on_post_tool_call(tool_name: str, args: Any = None, result: Any = None, task
 
 def _guidance_turn(env: dict) -> tuple | None:
     """``(store, agent_session_id)`` of this turn: the turn row for the bound message id in
-    any live adapter's store, else the latest turn of the bound chat/thread."""
-    stores = [s for ad in list(adapter_mod.ADAPTERS.values())
-              if (s := getattr(ad, "_store", None)) is not None]
+    any live adapter's store, else the latest turn of the bound chat/thread. The adapter of
+    the bound ``HERMES_SESSION_PROFILE`` is searched first (as ``agent_tools._fallback``
+    picks it), so two profiles serving the same chat each read their own session."""
+    from .agent_tools import _fallback  # lazy: agent_tools is heavy and imports tool modules
+
+    registry = dict(adapter_mod.ADAPTERS)
+    own = _fallback(registry, env.get("profile"))
+    ordered = [own] + [ad for ad in registry.values() if ad is not own]
+    stores = [s for ad in ordered if (s := getattr(ad, "_store", None)) is not None]
     mid, chat = env.get("message_id"), env.get("chat_id")
     if mid:
         for store in stores:

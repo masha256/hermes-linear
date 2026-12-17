@@ -118,3 +118,22 @@ def test_hook_no_adapters(monkeypatch, bind):
     monkeypatch.setattr(adapter_mod, "ADAPTERS", {})
     _linear(bind)
     assert hooks.on_pre_llm_call(**KW) is None
+
+
+@pytest.mark.parametrize("message_id", [MID, "not-recorded"])
+def test_hook_prefers_bound_profiles_adapter(monkeypatch, bind, message_id):
+    """Final review: two adapters both hold a turn for this chat (and message id); the one of
+    the bound ``HERMES_SESSION_PROFILE`` wins, wherever it sits in ``ADAPTERS``."""
+    other, mine = Store.open(":memory:"), Store.open(":memory:")
+    try:
+        for s, sid in ((other, "other-session"), (mine, SID)):
+            s.record_turn(MID, sid, CHAT, THREAD)
+            s.set_guidance(sid, [RULES[1]] if s is other else RULES)
+        monkeypatch.setattr(adapter_mod, "ADAPTERS", {"raymond": SimpleNamespace(_store=other),
+                                                      "neo": SimpleNamespace(_store=mine)})
+        bind(platform="linear", session_key="agent:main:linear:dm:x", message_id=message_id,
+             chat_id=CHAT, thread_id=THREAD, profile="neo")
+        assert hooks.on_pre_llm_call(**KW) == {"context": guidance.render(RULES)}
+    finally:
+        other.close()
+        mine.close()
