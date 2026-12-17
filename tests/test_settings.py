@@ -11,6 +11,7 @@ from hermes_linear.models import (
     AwaitDelegation,
     ContextItem,
     Decision,
+    DocReply,
     Fatal,
     Ignore,
     Interrupt,
@@ -241,6 +242,7 @@ def test_decision_models_frozen_with_fields():
         Interrupt(agent_session_id="s1"),
         Refuse(agent_session_id="s1", text="no"),
         Reply(agent_session_id="s1", issue_id="i1", text="task"),
+        DocReply(content_id="dc1", parent_id="c1", text="Noted."),
         SetMode(issue_id="i1", mode="delegated", generation=2),
         SetTitle(agent_session_id="s1", text="RET-1 · Fix it"),
         LinkPR(issue_id="i1", url="https://github.com/a/b/pull/1"),
@@ -260,7 +262,7 @@ def test_decision_models_frozen_with_fields():
         "user_id", "user_name", "text", "first_turn", "ack",
     ]
     assert [f.name for f in dataclasses.fields(ContextItem)] == [
-        "issue_id", "kind", "field", "old", "new", "actor", "at", "project",
+        "issue_id", "kind", "field", "old", "new", "actor", "at", "project", "document", "ref",
     ]
     # Decision alias covers every decision type.
     args = set(getattr(Decision, "__args__", ()))

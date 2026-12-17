@@ -36,8 +36,8 @@ from .linear_client import LinearClient
 from .listener import ListenerProtocolError, ProfileEndpoint, error_text, get_listener
 from .outbound import Outbound, media_text
 from .presentation import PlanRebuilder, add_pr_link
-from .models import (AddContext, AwaitDelegation, Fatal, Ignore, Interrupt, LinkPR, Refuse,
-                     Reply, ResolveControl, SetMode, SetTitle, StartTurn)
+from .models import (AddContext, AwaitDelegation, DocReply, Fatal, Ignore, Interrupt, LinkPR,
+                     Refuse, Reply, ResolveControl, SetMode, SetTitle, StartTurn)
 from .router import CHAT_PREFIX, RouterContext, chat_issue, route
 from .sessions_open import SessionOpener, write_session_title
 from .settings import (
@@ -203,6 +203,32 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return None
         return parent.get("identifier") or pt.identifier or parent["id"]
 
+    async def _document_of(self, comment_id: str) -> dict | None:
+        """The document of a document comment (RET-343), or None: best effort, bounded."""
+        client = self._client
+        if client is None:
+            return None
+        try:
+            return await asyncio.wait_for(client.comment_document(comment_id),
+                                          TASK_LOOKUP_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 - includes TimeoutError; never echo text
+            log.warning("linear: document lookup for comment %s failed: %s", comment_id,
+                        type(exc).__name__)
+            return None
+
+    async def _post_doc_reply(self, d: DocReply) -> None:
+        """The mention ack in a document thread (RET-310 §1.5): bounded, best effort."""
+        client = self._client
+        if client is None:
+            return
+        try:
+            await asyncio.wait_for(
+                client.comment_create_on_document(d.content_id, d.text, d.parent_id),
+                ACK_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 - the error code only, never the text
+            log.warning("linear: document reply in thread %s failed: code=%s", d.parent_id,
+                        getattr(exc, "code", None) or type(exc).__name__)
+
     # ------------------------------------------------------------ lifecycle
 
     def _load_settings(self) -> Settings:
@@ -247,7 +273,8 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._policy = AccessPolicy(settings.allowed_users, settings.allow_all_users)
         self._allow_from = gateway_allow_from(settings.allowed_users, self._policy.open)
         self._router_ctx = RouterContext(store, str(viewer["id"]), self._allowed,
-                                         viewer.get("displayName"), self._task_parent)
+                                         viewer.get("displayName"), self._task_parent,
+                                         document_of=self._document_of)
         self._writer = renderer.ActivityWriter(self._client)
         self._activity_writer = renderer.ActivityWriter(self._client)
         self.event_loop = asyncio.get_running_loop()
@@ -558,6 +585,8 @@ class LinearAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self.opener.cancel_delegation_timer(d.issue_id)
             self.opener.note_declined(d.issue_id)
             await self._post_ack(d.agent_session_id, renderer.response(d.text))
+        elif isinstance(d, DocReply):  # spawned: the next event's ack is never held
+            self._spawn(self._post_doc_reply(d))
         elif isinstance(d, AwaitDelegation):
             self.opener.await_delegation(d, event)
         elif isinstance(d, Fatal):

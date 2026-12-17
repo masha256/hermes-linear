@@ -1027,7 +1027,25 @@ def _parse_comment(args: dict) -> dict:
     if not isinstance(resolve, bool) or (resolve and reply_to is None) \
             or (reply_to is not None and a["edit_marker"] is not None):
         raise _Refusal("BAD_ARGS")
+    # RET-310 §5: a document's thread needs reply_to (an inline comment needs a selection
+    # the API can't express); with reply_to a marker is refused above.
+    if reply_to is None and _names_document(a["id"]):
+        raise _Refusal("BAD_ARGS")
     return a
+
+
+def _tools_document() -> Any:
+    """``tools_document``, imported here: it imports this module at load time."""
+    from . import tools_document
+    return tools_document
+
+
+def _names_document(ref: str) -> bool:
+    """``ref`` is a document URL or slug id (RET-310 §5). A bare UUID is not: it names
+    the issue if there is one, else the document (``_comment``)."""
+    td = _tools_document()
+    ref = ref.strip()
+    return bool(td._URL_RE.match(ref) or td._SLUG_RE.match(ref))
 
 
 def _with_marker(body: str, marker: str) -> str:
@@ -1035,24 +1053,79 @@ def _with_marker(body: str, marker: str) -> str:
     return f"{ANY_MARKER_RE.sub('', body).rstrip()}\n\n{_marker_tag(marker)}"
 
 
-async def _thread_of(ctx: ToolContext, issue: dict, reply_to: str) -> dict:
-    """The top-level comment of ``reply_to``'s thread (``comment_get`` shape), which must
-    be on ``issue``; else ``COMMENT_NOT_ON_ISSUE``. Linear refuses a reply's id as
-    ``parentId`` (live probe RET-142), so threads are one level deep."""
+async def _thread_of(ctx: ToolContext, reply_to: str, key: str, owner: str | None,
+                     code: str) -> dict:
+    """The top-level comment of ``reply_to``'s thread (``comment_get`` shape), whose
+    ``key`` (``issue_id`` / ``document_content_id``) must be ``owner``; else ``code``.
+    Linear refuses a reply's id as ``parentId`` (live probe RET-142), so threads are one
+    level deep."""
     c = await ctx.client.comment_get(reply_to)
-    if c is None or c["issue_id"] != issue["id"]:
-        raise _Refusal("COMMENT_NOT_ON_ISSUE")
+    if c is None or not owner or c.get(key) != owner:
+        raise _Refusal(code)
     if not c["parent_id"]:
         return c
     top = await ctx.client.comment_get(c["parent_id"])
-    if top is None or top["issue_id"] != issue["id"]:
-        raise _Refusal("COMMENT_NOT_ON_ISSUE")
+    if top is None or top.get(key) != owner:
+        raise _Refusal(code)
     return top
 
 
+async def _resolve_thread(ctx: ToolContext, thread: dict, out: dict) -> dict:
+    """After the reply ``out`` was posted: resolve ``thread`` (``resolve: true``)."""
+    if thread["resolved_at"]:
+        out["already_resolved"] = True  # Linear would re-stamp it: no resolve call
+    else:
+        try:
+            await ctx.client.comment_resolve(thread["id"], out["comment_id"])
+        except LinearError as exc:  # R12: the reply is posted; say so, don't lose it
+            return {"ok": False, "error": exc.code or "LINEAR_ERROR",
+                    "message": exc.detail or str(exc), "comment_id": out["comment_id"],
+                    "thread_id": thread["id"], "posted": True}
+    out["resolved"] = True
+    return out
+
+
+async def _document_thread(ctx: ToolContext, a: dict, doc: dict) -> dict:
+    """RET-310 §5: reply in ``doc``'s comment thread (``reply_to``, on this document).
+    Scope as ``linear_document update``: with no tree, or out of ``_in_scope``, the
+    document is an approval target (``- document "<title>"``)."""
+    if a["reply_to"] is None:
+        raise _Refusal("BAD_ARGS")
+    td = _tools_document()
+    treeless = _treeless(ctx)
+    if not treeless and (not ctx.is_linear or not ctx.session_issue_id):
+        raise _Refusal("NOT_LINEAR_SESSION")
+    if treeless or not await td._in_scope(ctx, doc):
+        td._document_target(ctx, doc)
+    thread = await _thread_of(ctx, a["reply_to"], "document_content_id",
+                              doc.get("content_id"), "BAD_ARGS")
+    _check_gate(ctx)  # after the scope and comment checks
+    body = _with_footer(a["body"], a["footer"]) if ctx.outside else a["body"]
+    out = {"ok": True,
+           "comment_id": await ctx.client.comment_create_on_document(
+               doc["content_id"], body, thread["id"]),
+           "url": doc.get("url"), "thread_id": thread["id"], "document_id": doc["id"]}
+    return await _resolve_thread(ctx, thread, out) if a["resolve"] else out
+
+
 async def _comment(ctx: ToolContext, a: dict) -> dict:
-    issue = await _writable(ctx, a["id"])
-    thread = await _thread_of(ctx, issue, a["reply_to"]) if a["reply_to"] else None
+    td = _tools_document()
+    if _names_document(a["id"]):
+        return await _document_thread(ctx, a, await td._document(ctx, td.doc_ref(a["id"])))
+    try:
+        issue = await _writable(ctx, a["id"])
+    except LinearError as exc:
+        # RET-310 §5: a bare UUID that names no issue may name a document. Any other
+        # failure of the issue path (a refusal, a scope verdict) stands.
+        ref = a["id"].strip()
+        if exc.code != "NOT_FOUND" or not td._UUID_RE.match(ref):
+            raise
+        doc = await ctx.client.document_get(ref)
+        if not doc:
+            raise
+        return await _document_thread(ctx, a, doc)
+    thread = (await _thread_of(ctx, a["reply_to"], "issue_id", issue["id"],
+                               "COMMENT_NOT_ON_ISSUE") if a["reply_to"] else None)
     _check_gate(ctx)  # after the scope and comment checks
     body, marker = a["body"], a["edit_marker"]
     if ctx.outside:  # the origin footer (spec §4), before the marker so the tag stays last
@@ -1068,17 +1141,7 @@ async def _comment(ctx: ToolContext, a: dict) -> dict:
         out = done(await ctx.client.comment_create(issue["id"], body, parent_id=thread["id"]),
                    False)
         out.update(thread_id=thread["id"], resolved=bool(thread["resolved_at"]))
-        if a["resolve"] and thread["resolved_at"]:
-            out["already_resolved"] = True  # Linear would re-stamp it: no resolve call
-        elif a["resolve"]:
-            try:
-                await ctx.client.comment_resolve(thread["id"], out["comment_id"])
-            except LinearError as exc:  # R12: the reply is posted; say so, don't lose it
-                return {"ok": False, "error": exc.code or "LINEAR_ERROR",
-                        "message": exc.detail or str(exc), "comment_id": out["comment_id"],
-                        "thread_id": thread["id"], "posted": True}
-            out["resolved"] = True
-        return out
+        return await _resolve_thread(ctx, thread, out) if a["resolve"] else out
     if marker is None:
         return done(await ctx.client.comment_create(issue["id"], body), False)
     tag = _marker_tag(marker)
@@ -1721,7 +1784,8 @@ TOOL_SCHEMAS: dict[str, dict] = {
     },
     "linear_comment": {
         "name": "linear_comment",
-        "description": ("Comment on a Linear issue as the Linear app. With edit_marker, edit "
+        "description": ("Comment on a Linear issue, or reply in a document's comment thread, "
+                        "as the Linear app. With edit_marker, edit "
                         "the app's earlier comment carrying that marker instead of adding a "
                         "new one. With reply_to, reply in that comment's thread; resolve: true "
                         "also resolves the thread (needs reply_to; not with edit_marker). "
@@ -1730,15 +1794,23 @@ TOOL_SCHEMAS: dict[str, dict] = {
                         "before, also already_resolved: true. If resolving fails after the "
                         "reply was posted, the error carries posted: true with comment_id "
                         "and thread_id: the reply exists, so don't re-run the call. "
+                        "In a document's comment thread: id is the document (UUID, slug id "
+                        "or URL) and reply_to a comment on it (required; no edit_marker); "
+                        "the result has document_id and url, and resolved only with "
+                        "resolve. "
                         + _GATED_NOTE),
         "parameters": {"type": "object", "properties": {
-            "id": {"type": "string", "description": _ISSUE_REF},
+            "id": {"type": "string",
+                   "description": (_ISSUE_REF + " Or a document (UUID, slug id or "
+                                   "linear.app/<ws>/document/ URL), with reply_to; a UUID "
+                                   "naming an issue means the issue.")},
             "body": {"type": "string", "description": "Markdown."},
             "edit_marker": {"type": "string",
                             "description": "Stable key, e.g. status (letters, digits, _.:-)."},
             "reply_to": {"type": "string",
                          "description": ("Comment UUID on this issue (linear_issue_get "
-                                         "comments); a reply's id means its thread.")},
+                                         "comments) or document; a reply's id means its "
+                                         "thread.")},
             "resolve": {"type": "boolean",
                         "description": "With reply_to: resolve the thread after replying."},
         }, "required": ["id", "body"]},

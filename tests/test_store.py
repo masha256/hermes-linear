@@ -106,6 +106,38 @@ def test_pending_cap_deletes_oldest_when_no_merge(store):
     assert pending[-1].field == "f249"
 
 
+def test_pending_cap_keeps_documents_apart(store):
+    docs = {"A": "refA", "B": "refB"}
+    titles = ["A", "B"] * ((MAX_PENDING_ITEMS + 50) // 2)  # interleaved A, B, A, B...
+    items = [
+        ContextItem(issue_id="I1", kind="document", field="edited", old=None, new=None,
+                    actor="u", at=f"t{i:04d}", document=title, ref=docs[title])
+        for i, title in enumerate(titles)
+    ]
+    store.add_context(items)
+    pending = store.pending_context("I1")
+    assert len(pending) <= MAX_PENDING_ITEMS
+    assert {p.document for p in pending} == {"A", "B"}
+    for p in pending:
+        assert p.ref == docs[p.document]
+
+
+def test_pending_cap_never_merges_document_comments(store):
+    def doc(field, old=None, new=None, ref="slug", at="t"):
+        return ContextItem(issue_id="I1", kind="document", field=field, old=old, new=new,
+                           actor="u", at=at, document="Doc", ref=ref)
+
+    comments = [doc("comment", old="quote ONE", new="body one", ref="c1 on slug", at="t0"),
+                doc("comment", old="quote TWO", new="body two", ref="c2 on slug", at="t1")]
+    edits = [doc("edited", at=f"t{i + 2:04d}") for i in range(MAX_PENDING_ITEMS)]
+    store.add_context([*comments, *edits])
+    pending = store.pending_context("I1")
+    assert len(pending) <= MAX_PENDING_ITEMS
+    kept = [(p.old, p.new, p.ref) for p in pending if p.field == "comment"]
+    assert kept == [("quote ONE", "body one", "c1 on slug"),
+                    ("quote TWO", "body two", "c2 on slug")]
+
+
 def test_pending_cap_per_ticket(store):
     store.add_context([_item(issue="I2")])
     store.add_context([_item(field=f"f{i}") for i in range(250)])
@@ -589,6 +621,62 @@ def test_record_document_roundtrip_and_restart(tmp_path):
         assert s.created_by("T1") == set()  # documents are not created issues
     finally:
         s.close()
+
+
+def test_pending_context_round_trips_document_and_ref(store):
+    it = ContextItem(issue_id="I1", kind="document", field="comment", old="the para",
+                     new="why?", actor="Mike", at="t0", document="Spec: X",
+                     ref="c1 on abc123")
+    store.add_context([it])
+    assert store.pending_context("I1") == [it]
+    items, _ = store.pending_context_batch("I1")
+    assert items == [it]
+
+
+# The pending_context DDL before RET-310 (origin/main), verbatim.
+_OLD_PENDING_CONTEXT_DDL = """
+CREATE TABLE IF NOT EXISTS pending_context (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id    TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    field       TEXT NOT NULL,
+    old         TEXT,
+    new         TEXT,
+    actor       TEXT NOT NULL,
+    at          TEXT NOT NULL,
+    project     TEXT,
+    consumed_by TEXT
+);
+"""
+
+
+def test_pending_context_adds_document_columns_to_old_db(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(_OLD_PENDING_CONTEXT_DDL)
+    conn.execute("INSERT INTO pending_context (issue_id, kind, field, old, new, actor, at) "
+                 "VALUES ('I1', 'issue', 'state', 'Todo', 'Done', 'Mike', 't0')")
+    conn.execute("INSERT INTO pending_context (issue_id, kind, field, old, new, actor, at, "
+                 "project) VALUES ('I1', 'project', 'status', NULL, 'Paused', 'Val', 't1', 'V')")
+    conn.commit()
+    conn.close()
+    for _ in range(2):  # the second open must be a no-op
+        s = Store.open(path)
+        try:
+            items = s.pending_context("I1")
+            assert [(i.field, i.new) for i in items] == [("state", "Done"), ("status", "Paused")]
+            assert all(i.document is None and i.ref is None for i in items)
+            cols = [r[1] for r in s.conn.execute("PRAGMA table_info(pending_context)")]
+            assert cols.count("document") == 1 and cols.count("ref") == 1
+        finally:
+            s.close()
+
+
+def test_document_owner(store):
+    store.record_document("T1", "d1")
+    assert store.document_owner("d1") == "T1"
+    assert store.document_owner("unknown") is None
 
 
 def test_documents_by_other_owner_empty(store):

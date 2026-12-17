@@ -79,7 +79,9 @@ CREATE TABLE IF NOT EXISTS pending_context (
     actor       TEXT NOT NULL,
     at          TEXT NOT NULL,
     project     TEXT,
-    consumed_by TEXT
+    consumed_by TEXT,
+    document    TEXT,
+    ref         TEXT
 );
 CREATE INDEX IF NOT EXISTS pending_issue ON pending_context(issue_id, consumed_by, id);
 
@@ -217,6 +219,9 @@ _CONTROL_COLUMNS = (
     ("authority", "TEXT"),  # JSON: an approval's asking-time authority (who may answer)
 )
 
+# Columns added to ``pending_context`` after release; migrated in ``Store.__init__``.
+_CONTEXT_COLUMNS = (("document", "TEXT"), ("ref", "TEXT"))
+
 
 # ------------------------------------------------------------------ rows
 
@@ -341,6 +346,10 @@ class Store:
             for col, ddl in _REQUEST_COLUMNS:  # pre-armed_at databases
                 if col not in req_cols:
                     conn.execute(f"ALTER TABLE approval_requests ADD COLUMN {col} {ddl}")
+            ctx_cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_context)")}
+            for col, ddl in _CONTEXT_COLUMNS:  # pre-document databases
+                if col not in ctx_cols:
+                    conn.execute(f"ALTER TABLE pending_context ADD COLUMN {col} {ddl}")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version < 2:
                 _migrate_sessions_v2(conn)
@@ -630,8 +639,9 @@ class Store:
         def go() -> None:
             self.conn.executemany(
                 "INSERT INTO pending_context (issue_id, kind, field, old, new, actor, at, "
-                "project) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                [(i.issue_id, i.kind, i.field, i.old, i.new, i.actor, i.at, i.project)
+                "project, document, ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(i.issue_id, i.kind, i.field, i.old, i.new, i.actor, i.at, i.project,
+                  i.document, i.ref)
                  for i in items],
             )
             for issue_id in {i.issue_id for i in items}:
@@ -649,15 +659,18 @@ class Store:
         count = self._pending_count(issue_id)
         if count <= MAX_PENDING_ITEMS:
             return
-        # 1) Collapse duplicate (kind, field, project) groups, oldest group first,
-        #    into one row: earliest ``old``, latest ``new``/actor/at, latest position.
-        #    Keeping the group's MAX id is load-bearing for consume watermarks:
-        #    see ``pending_context_batch``.
+        # 1) Collapse duplicate (kind, field, project, document) groups, oldest
+        #    group first, into one row: earliest ``old``, latest ``new``/actor/at,
+        #    latest position. Keeping the group's MAX id is load-bearing for
+        #    consume watermarks: see ``pending_context_batch``. Document
+        #    comments, replies and mentions never merge (each is its own thread
+        #    item); only step 2 drops them.
         groups = self._all(
-            "SELECT kind, field, project, MIN(id) AS first_id, MAX(id) AS last_id, "
+            "SELECT kind, field, project, document, MIN(id) AS first_id, MAX(id) AS last_id, "
             "COUNT(*) AS n FROM pending_context "
             "WHERE issue_id = ? AND consumed_by IS NULL "
-            "GROUP BY kind, field, project HAVING n > 1 ORDER BY first_id",
+            "AND NOT (kind = 'document' AND field IN ('comment', 'reply', 'mention')) "
+            "GROUP BY kind, field, project, document HAVING n > 1 ORDER BY first_id",
             (issue_id,),
         )
         for g in groups:
@@ -671,8 +684,8 @@ class Store:
             )
             self.conn.execute(
                 "DELETE FROM pending_context WHERE issue_id = ? AND consumed_by IS NULL "
-                "AND kind = ? AND field = ? AND project IS ? AND id <> ?",
-                (issue_id, g["kind"], g["field"], g["project"], g["last_id"]),
+                "AND kind = ? AND field = ? AND project IS ? AND document IS ? AND id <> ?",
+                (issue_id, g["kind"], g["field"], g["project"], g["document"], g["last_id"]),
             )
             count -= g["n"] - 1
         # 2) Still over: drop the oldest.
@@ -687,7 +700,7 @@ class Store:
     def pending_context(self, issue_id: str) -> list[ContextItem]:
         with self._lock:
             rows = self._all(
-                "SELECT issue_id, kind, field, old, new, actor, at, project "
+                "SELECT issue_id, kind, field, old, new, actor, at, project, document, ref "
                 "FROM pending_context WHERE issue_id = ? AND consumed_by IS NULL ORDER BY id",
                 (issue_id,),
             )
@@ -709,7 +722,7 @@ class Store:
         """
         with self._lock:
             rows = self._all(
-                "SELECT id, issue_id, kind, field, old, new, actor, at, project "
+                "SELECT id, issue_id, kind, field, old, new, actor, at, project, document, ref "
                 "FROM pending_context WHERE issue_id = ? AND consumed_by IS NULL ORDER BY id",
                 (issue_id,),
             )
@@ -1024,6 +1037,14 @@ class Store:
             "SELECT document_id FROM created_documents WHERE owner_issue_id = ?",
             (owner_issue_id,))
         return {r["document_id"] for r in rows}
+
+    def document_owner(self, document_id: str) -> str | None:
+        """The session ticket the agent tools created ``document_id`` from, if any."""
+        with self._lock:
+            r = self._one(
+                "SELECT owner_issue_id FROM created_documents WHERE document_id = ?",
+                (document_id,))
+        return r["owner_issue_id"] if r else None
 
     def cache_state(self, state_id: str, name: str) -> None:
         self._write(lambda: self.conn.execute(

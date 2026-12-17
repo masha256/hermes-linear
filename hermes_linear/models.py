@@ -25,6 +25,8 @@ class ContextItem:
     actor: str
     at: str
     project: str | None = None
+    document: str | None = None  # kind="document": the document's title
+    ref: str | None = None       # kind="document" comments: "<comment id> on <slug id>"
 
 
 # ---------------------------------------------------------------- decisions
@@ -100,6 +102,18 @@ class Reply:
 
 
 @dataclass(frozen=True)
+class DocReply:
+    """Post ``text`` as a reply in a document comment thread (RET-310 §1.5, the mention ack).
+
+    ``parent_id`` is the thread's top-level comment. Best effort: a failure changes nothing.
+    """
+
+    content_id: str
+    parent_id: str
+    text: str
+
+
+@dataclass(frozen=True)
 class SetMode:
     """Change the ticket's working mode (e.g. delegated vs mention-only)."""
 
@@ -158,6 +172,7 @@ Decision = Union[
     Interrupt,
     Refuse,
     Reply,
+    DocReply,
     SetMode,
     SetTitle,
     LinkPR,
@@ -171,6 +186,7 @@ __all__ = [
     "AwaitDelegation",
     "ContextItem",
     "Decision",
+    "DocReply",
     "Fatal",
     "Ignore",
     "Interrupt",

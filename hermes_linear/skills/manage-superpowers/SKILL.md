@@ -11,9 +11,8 @@ delegated ticket starts with "build with hermes" or the repo has `.hermes-linear
 overlay: at each stage, load `superpowers:<stage>`, follow it, then apply the differences below.
 Never restate or edit superpowers itself. Git is the source of truth; Linear holds rendered copies.
 
-**Without superpowers** (`superpowers:<stage>` not found): say once in the thread that it isn't
-installed, so there is no spec → plan → SDD and no task sub-tickets. Skip Setup and Per-stage
-differences; work the ticket directly with the tools, per Questions and approvals.
+**Without superpowers** (`superpowers:<stage>` not found): say so once in the thread (no spec,
+plan, SDD or task sub-tickets); skip Setup and Per-stage differences; work per Questions and approvals.
 
 ## Calling the tools
 
@@ -30,7 +29,8 @@ direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The fi
   `milestone?`): parent's, else session's (outside: `default_*` settings) team/project; others ask.
 - `linear_issue_update` (`id`, `title?`, `description?`, `state?`, `add_labels?`, `remove_labels?`,
   `parent?`, `project?`, create's others but `team`): `null` clears; `parent: ""` detaches.
-- `linear_comment` (`id`, `body`, `edit_marker?`, `reply_to?`: a comment UUID's thread, `resolve?`).
+- `linear_comment` (`id`, `body`, `edit_marker?`, `reply_to?`: a comment UUID's thread, `resolve?`);
+  it also replies in a document's thread (`id` = the document, `reply_to` required).
 - `linear_sync_spec` (`path`, `summary`), `linear_sync_plan` (`path`, `summary`): `path` ABSOLUTE.
 - `linear_task_state` (`id`, `state`, `summary?`, `question?`, `blocked_by?`): states in SDD below.
 - `linear_query` (`query`, `variables?`): read-only GraphQL; a result over 50,000 chars is refused.
@@ -38,8 +38,9 @@ direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The fi
 - `linear_session_link` (`url`, `label?`): show a link (the PR) on this turn's agent session.
 - `linear_relation` (`id`, `type`: `blocks|blocked_by|related|duplicate_of`, `other`).
 - `linear_lookup` (`kind`, `team?`, `project?`, `query?`): the names (and ids) write tools accept.
-- `linear_project` (`action`: `get|post_update|milestone|link`, `project?`, …) and `linear_document`
-  (`action`: `get|create|update`, `id?`, `title?`, `content?`, `issue?|project?`): projects, docs.
+- `linear_project` (`action`: `get|post_update|milestone|link`, `project?`, …): projects.
+- `linear_document` (`action`: `get|create|update`, `id?`, `title?`, `content?`; create in one of
+  `issue?|project?|team?|cycle?|release?`, or as a page under `parent?`): documents.
 
 They act as the Linear app, never raise and fail as `{"ok": false, "error": …}`. Re-runs are safe (a
 URL re-link is `ALREADY_LINKED`, a relation `ALREADY_RELATED`, any other one between the pair
@@ -96,8 +97,8 @@ choices and design-section approvals are selects. No visual companion (it can't 
 
 **Spec.** Header line `Linear: <session ticket ID>` (before the first `## ` heading). Commit, then
 `linear_sync_spec` (absolute path; `summary`, a few sentences for the description: what it builds
-and the key decisions). Review gate: a select; review reads the `Spec:` document, but answers stay in
-the ticket thread (comments on documents don't reach the session). Each change: edit → commit → sync.
+and the key decisions). Review gate: a select. Comments on the `Spec:`/`Plan:` documents arrive in the
+digest; gate answers still go in the ticket thread. Each change: edit → commit → sync.
 
 **Plan.** Load `superpowers:writing-plans`. Header `Linear: <ID>`; task headings `### Task N: <name>`.
 Commit, then `linear_sync_plan` (absolute path; `summary` as for the spec, plus the task count and
@@ -122,10 +123,9 @@ points and questions (a turn that only moves a task along ends with a one-line r
   with `blocked_by` (`question` optional). `LABEL_MISSING`: ask once for a team `Blocked` label.
 
 **Finish.** Open the PR from the branch (load `superpowers:finishing-a-development-branch`
-for the mechanics; never merge). Then `linear_session_link` the PR URL and `linear_attach` it
-to the session ticket (`id=<session ticket>, url=<PR URL>`; `ALREADY_LINKED` means done). Move
-the project ticket to In Review (`linear_issue_update(id=<session ticket>, state="In Review")`),
-then end with the final reply (PR link and a short summary).
+for the mechanics; never merge). Then `linear_session_link` the PR URL and `linear_attach` it to
+the session ticket (`ALREADY_LINKED` means done). Move that ticket to In Review
+(`linear_issue_update(id=<session ticket>, state="In Review")`); final reply: PR link and summary.
 
 ## Large projects
 

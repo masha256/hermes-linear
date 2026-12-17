@@ -8,6 +8,8 @@ URLs).
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from fake_workspace import PROJECT, FakeWorkspace
@@ -68,7 +70,11 @@ def test_schema_and_registration():
     assert s["name"] == TOOL and "Linear app" in s["description"]
     assert "APPROVAL_REQUIRED" in s["description"] and "ALREADY_EXISTS" in s["description"]
     props = s["parameters"]["properties"]
-    assert list(props) == ["action", "id", "title", "content", "issue", "project"]
+    assert list(props) == ["action", "id", "title", "content", "issue", "project", "team",
+                           "cycle", "release", "parent"]
+    for word in ("ALREADY_EXISTS", "DOCUMENT_NOT_FOUND", "'Spec:'", "'Plan:'", "team",
+                 "cycle", "release", "parent", "pages", "container"):
+        assert word in s["description"], word
     assert props["action"]["enum"] == ["get", "create", "update"]
     assert all(props[k]["type"] == "string" and props[k].get("description") for k in props)
     assert s["parameters"]["required"] == ["action"]
@@ -116,7 +122,8 @@ def test_get_by_uuid_slug_and_url(pin_ctx, ws, adapter):
     want = {"ok": True, "document": {
         "id": did, "title": "Spec: X", "url": d["url"], "content": "# X",
         "issue": {"identifier": "RET-1", "title": "Session issue"}, "project": None,
-        "creator": "Neo", "updated_at": d["updated_at"]}}
+        "creator": "Neo", "updated_at": d["updated_at"],
+        "container": {"kind": "issue", "name": "RET-1"}, "parent": None, "pages": []}}
     for ref in (did, d["slugId"], d["url"], d["url"] + "?a=b#c"):
         assert linear_document({"action": "get", "id": ref}) == want, ref
     pid = ws.add_document("Roadmap", "r", project=PROJECT["id"])
@@ -177,7 +184,9 @@ def test_create_on_session_ticket_no_prompt(pin_ctx, ws, adapter):
 
 
 @pytest.mark.parametrize("title", ["Spec: Mine", "Plan: Mine", "  Spec:x", "Plan:"])
-@pytest.mark.parametrize("target", [{}, {"issue": "OTH-9"}, {"project": "Hermes"}])
+@pytest.mark.parametrize("target", [{}, {"issue": "OTH-9"}, {"project": "Hermes"},
+                                    {"team": "RET"}, {"cycle": "7"}, {"release": "1.0"},
+                                    {"parent": "dd7c3ea51183"}])
 def test_create_reserved_sync_title_bad_args(pin_ctx, ws, adapter, title, target):
     """Ruling 11: ``Spec:`` / ``Plan:`` titles (after strip, case-sensitive) belong to the
     sync tools; refused before any read or gate, wherever the document would go."""
@@ -440,6 +449,10 @@ def test_update_needs_a_field(pin_ctx, ws, extra):
     {"action": "create", "id": "dd7c3ea51183", "title": "x", "content": ""},
     {"action": "update", "id": "dd7c3ea51183", "title": "x", "issue": "RET-1"},
     {"action": "update", "id": "dd7c3ea51183", "title": "x", "project": "Hermes"},
+    {"action": "update", "id": "dd7c3ea51183", "title": "x", "team": "RET"},
+    {"action": "update", "id": "dd7c3ea51183", "title": "x", "parent": "0123456789ab"},
+    {"action": "get", "id": "dd7c3ea51183", "cycle": "7"},
+    {"action": "get", "id": "dd7c3ea51183", "release": "1.0"},
     {"action": "update", "title": "x"},
     {"action": "get", "id": "dd7c3ea51183", "foo": "bar"},
     {"id": "dd7c3ea51183"},
@@ -486,3 +499,249 @@ def test_chat_document_create_asks_records_nothing(pin_ctx, ws, adapter):
     assert _approve_and_rerun(adapter, proj)["ok"] is True
     assert _owned_documents(adapter) == 0
     assert [w[0] for w in ws.writes()] == ["document_create", "document_create"]
+
+
+# -- containers and pages (RET-310 spec §4)
+
+TEAM_ID, OTHER_TEAM = "team-1", "team-2"
+CYC7, CYC8, REL = "cyc-7", "cyc-8", "rel-1"
+
+
+@pytest.fixture
+def boxes(ws):
+    """A second team ``OPS``, two cycles of the session ticket's team (``Sprint 7`` #7 and
+    an unnamed #8) and a release ``1.0``."""
+    ws.add_team(OTHER_TEAM, "OPS", "Operations")
+    ws.cycles_rows[TEAM_ID] = [{"id": CYC7, "number": 7, "name": "Sprint 7"},
+                               {"id": CYC8, "number": 8, "name": ""}]
+    ws.cycles_rows[OTHER_TEAM] = [{"id": "cyc-ops", "number": 9, "name": "Ops 9"}]
+    ws.add_release(REL, "1.0")
+    return ws
+
+
+def _create(**kw):
+    return {"action": "create", "title": kw.pop("title", "Notes"),
+            "content": kw.pop("content", "c"), **kw}
+
+
+@pytest.mark.parametrize("arg, ref, kwarg, box_id, line, shown", [
+    ("team", "RET", "team_id", TEAM_ID, '- team "RET"', "RET"),
+    ("team", "operations", "team_id", OTHER_TEAM, '- team "OPS"', "OPS"),
+    ("team", OTHER_TEAM, "team_id", OTHER_TEAM, '- team "OPS"', "OPS"),
+    ("cycle", "7", "cycle_id", CYC7, '- cycle "Sprint 7"', "Sprint 7"),
+    ("cycle", "sprint 7", "cycle_id", CYC7, '- cycle "Sprint 7"', "Sprint 7"),
+    ("cycle", "8", "cycle_id", CYC8, '- cycle "8"', "8"),
+    ("cycle", CYC8, "cycle_id", CYC8, '- cycle "8"', "8"),
+    ("release", "1.0", "release_id", REL, '- release "1.0"', "1.0"),
+    ("release", REL, "release_id", REL, '- release "1.0"', "1.0"),
+])
+def test_create_in_team_cycle_release_always_asks(pin_ctx, boxes, adapter, arg, ref, kwarg,
+                                                 box_id, line, shown):
+    """Team, cycle and release documents always ask (the session ticket's own included);
+    the first pass writes nothing, the approved re-call creates once and records it."""
+    ws = boxes
+    args = _create(**{arg: ref})
+    out = linear_document(dict(args))
+    assert out["ok"] is False and out["error"] == "APPROVAL_REQUIRED", out
+    assert ws.writes() == []
+    req = _request(adapter, args)
+    assert req.targets == [box_id] and f"\n{line}\n" in req.message
+    out = _approve_and_rerun(adapter, args)
+    did = out["document_id"]
+    assert out == {"ok": True, "document_id": did, "url": ws.documents[did]["url"], arg: shown}
+    assert _calls(ws, "document_create") == [("Notes", "c", None, None, {kwarg: box_id})]
+    assert ws.documents[did][arg] == box_id
+    assert adapter._store.documents_by(SELF) == {did}
+
+
+def test_create_cycle_resolves_in_session_ticket_team(pin_ctx, boxes, adapter):
+    """``cycle`` takes no team: another team's cycle is a miss with candidates."""
+    out = linear_document(_create(cycle="Ops 9"))
+    assert out["ok"] is False and out["error"] == "CYCLE_NOT_FOUND", out
+    assert {c["id"] for c in out["candidates"]} == {CYC7, CYC8}
+    assert ("cycles", TEAM_ID) in boxes.calls and ("cycles", OTHER_TEAM) not in boxes.calls
+    assert boxes.writes() == [] and _requests(adapter) == 0
+
+
+@pytest.mark.parametrize("arg, ref, code", [
+    ("team", "NOPE", "TEAM_NOT_FOUND"), ("cycle", "99", "CYCLE_NOT_FOUND"),
+    ("release", "2.0", "RELEASE_NOT_FOUND")])
+def test_create_container_miss_has_candidates(pin_ctx, boxes, adapter, arg, ref, code):
+    out = linear_document(_create(**{arg: ref}))
+    assert out["ok"] is False and out["error"] == code and out["candidates"], out
+    assert boxes.writes() == [] and _requests(adapter) == 0
+
+
+def test_create_parent_miss_is_document_not_found(pin_ctx, boxes, adapter):
+    out = linear_document(_create(parent="0123456789ab"))
+    assert out == {"ok": False, "error": "DOCUMENT_NOT_FOUND"}
+    assert boxes.writes() == [] and _requests(adapter) == 0
+
+
+@pytest.mark.parametrize("extra", [
+    {"issue": "RET-1", "team": "RET"}, {"project": "Hermes", "cycle": "7"},
+    {"team": "RET", "release": "1.0"}, {"cycle": "7", "parent": "0123456789ab"},
+    {"issue": "RET-1", "parent": "0123456789ab"}, {"release": "1.0", "project": "Hermes"},
+    {"team": " "}, {"cycle": ""}, {"release": "  "}, {"parent": ""},
+    {"parent": "not a ref"}, {"team": 5}, {"release": ["1.0"]}, {"cycle": True},
+])
+def test_create_container_bad_args(pin_ctx, boxes, adapter, extra):
+    assert linear_document(_create(**extra)) == {"ok": False, "error": "BAD_ARGS"}
+    assert boxes.calls == [] and _requests(adapter) == 0
+
+
+def test_create_null_second_container_is_fine(pin_ctx, boxes, adapter):
+    out = linear_document(_create(issue="RET-2", team=None, cycle=None, release=None,
+                                  parent=None, project=None))
+    assert out["ok"] is True and out["issue"] == "RET-2", out
+    out = linear_document(_create(title="T2", team="RET", issue=None))
+    assert out["error"] == "APPROVAL_REQUIRED", out
+
+
+def test_create_cycle_treeless_bad_args(pin_ctx, boxes, adapter):
+    """No session ticket, no team to look a cycle up in."""
+    pin_ctx(chat=True)
+    assert linear_document(_create(cycle="7")) == {"ok": False, "error": "BAD_ARGS"}
+    pin_ctx(linear=False)
+    _outside(adapter, "approve")
+    assert linear_document(_create(cycle="7")) == {"ok": False, "error": "BAD_ARGS"}
+    assert boxes.writes() == [] and _requests(adapter) == 0
+
+
+def test_create_team_outside_asks_records_nothing(pin_ctx, boxes, adapter):
+    pin_ctx(linear=False)
+    _outside(adapter, "approve")
+    args = _create(team="OPS")
+    assert linear_document(dict(args))["error"] == "APPROVAL_REQUIRED"
+    assert _request(adapter, args).targets == [OTHER_TEAM]
+    assert _approve_and_rerun(adapter, args)["ok"] is True
+    assert _owned_documents(adapter) == 0
+
+
+def test_create_container_without_any_session_refused(pin_ctx, boxes):
+    pin_ctx(linear=False, outside=False)
+    for extra in ({"team": "RET"}, {"release": "1.0"}, {"parent": "0123456789ab"}):
+        out = linear_document(_create(**extra))
+        assert out == {"ok": False, "error": "NOT_LINEAR_SESSION"}, extra
+    assert boxes.writes() == []
+
+
+def test_create_team_deny_mode_refuses(pin_ctx, boxes, adapter):
+    deny_mode(adapter)
+    assert linear_document(_create(team="RET")) == {"ok": False, "error": "OUT_OF_SCOPE"}
+    assert boxes.writes() == []
+
+
+def test_create_page_under_own_or_in_scope_document_no_prompt(pin_ctx, boxes, adapter):
+    """A page under a document this ticket created, or one on an in-scope issue (a human's
+    on a child), runs without asking and is recorded for the session ticket."""
+    ws = boxes
+    mine = linear_document(_create(title="Roadmap", team=None, project="Hermes"))
+    assert mine["error"] == "APPROVAL_REQUIRED"
+    mine = _approve_and_rerun(adapter, _create(title="Roadmap", team=None, project="Hermes"))
+    child_doc = ws.add_document("Child doc", issue="RET-2", creator="someone")
+    requests = _requests(adapter)
+    for parent, ref in ((mine["document_id"], mine["document_id"]),
+                        (child_doc, ws.documents[child_doc]["url"]),
+                        (child_doc, ws.documents[child_doc]["slugId"])):
+        title = f"Page {ref}"
+        out = linear_document(_create(title=title, parent=ref))
+        assert out["ok"] is True, out
+        did = out["document_id"]
+        assert out == {"ok": True, "document_id": did, "url": ws.documents[did]["url"],
+                       "parent": ws.documents[parent]["title"]}
+        assert ws.documents[did]["parent"] == parent
+        assert did in adapter._store.documents_by(SELF)
+    assert [c[-1] for c in _calls(ws, "document_create")[1:]] == [
+        {"parent_id": mine["document_id"]}, {"parent_id": child_doc}, {"parent_id": child_doc}]
+    assert _requests(adapter) == requests
+
+
+def test_create_page_under_other_document_asks(pin_ctx, boxes, adapter):
+    ws = boxes
+    theirs = ws.add_document("Their doc", issue="OTH-9")
+    args = _create(title="Page", parent=theirs)
+    out = linear_document(dict(args))
+    assert out["error"] == "APPROVAL_REQUIRED" and ws.writes() == []
+    req = _request(adapter, args)
+    assert req.targets == [theirs] and '\n- document "Their doc"\n' in req.message
+    out = _approve_and_rerun(adapter, args)
+    assert out["ok"] is True and ws.documents[out["document_id"]]["parent"] == theirs
+    # a team document nobody recorded is out of scope too; deny mode refuses
+    team_doc = ws.add_document("Team doc", team=TEAM_ID)
+    assert linear_document(_create(title="P2", parent=team_doc))["error"] == "APPROVAL_REQUIRED"
+    deny_mode(adapter)
+    assert linear_document(_create(title="P3", parent=team_doc)) == {
+        "ok": False, "error": "OUT_OF_SCOPE"}
+    # treeless: every parent is a target, even one this ticket created
+    pin_ctx(chat=True)
+    adapter._settings = dataclasses.replace(adapter._settings, out_of_scope_writes="approve")
+    mine = ws.add_document("Mine", issue="RET-1")
+    adapter._store.record_document(SELF, mine)
+    chat_args = _create(title="P4", parent=mine)
+    assert linear_document(dict(chat_args))["error"] == "APPROVAL_REQUIRED"
+    assert _request(adapter, chat_args).targets == [mine]
+
+
+@pytest.mark.parametrize("seed, arg, ref", [
+    ({"team": TEAM_ID}, "team", "RET"), ({"cycle": CYC7}, "cycle", "7"),
+    ({"release": REL}, "release", "1.0")])
+def test_create_already_exists_per_container(pin_ctx, boxes, adapter, seed, arg, ref):
+    ws = boxes
+    dup = ws.add_document("Notes", **seed)
+    ws.add_document("Notes", issue="RET-1")  # same title elsewhere: not this container's
+    out = linear_document(_create(title=" Notes ", **{arg: ref}))
+    assert out == {"ok": False, "error": "ALREADY_EXISTS", "document_id": dup,
+                   "url": ws.documents[dup]["url"]}
+    assert _requests(adapter) == 0 and ws.writes() == []
+    assert linear_document(_create(title="notes", **{arg: ref}))["error"] == "APPROVAL_REQUIRED"
+
+
+def test_create_already_exists_per_parent(pin_ctx, boxes, adapter):
+    ws = boxes
+    top = ws.add_document("Top", issue="RET-1")
+    other = ws.add_document("Other", issue="RET-1")
+    page = ws.add_document("Notes", parent=top)
+    out = linear_document(_create(parent=top))
+    assert out == {"ok": False, "error": "ALREADY_EXISTS", "document_id": page,
+                   "url": ws.documents[page]["url"]}
+    # the issue's own documents and another parent's pages are no duplicate
+    assert linear_document(_create(parent=other))["ok"] is True
+    assert ("documents_in", ("parent", top)) in ws.calls
+
+
+def test_get_container_parent_pages(pin_ctx, boxes, adapter):
+    ws = boxes
+    top = ws.add_document("Top", issue="RET-1")
+    p1, p2 = ws.add_document("P1", parent=top), ws.add_document("P2", parent=top)
+    doc = linear_document({"action": "get", "id": top})["document"]
+    assert doc["container"] == {"kind": "issue", "name": "RET-1"} and doc["parent"] is None
+    assert doc["pages"] == [{"id": p1, "title": "P1"}, {"id": p2, "title": "P2"}]
+    doc = linear_document({"action": "get", "id": p1})["document"]
+    assert doc["parent"] == {"id": top, "title": "Top"} and doc["pages"] == []
+    assert doc["container"] == {"kind": "issue", "name": "RET-1"}
+    for seed, want in (({"team": TEAM_ID}, {"kind": "team", "name": "RET"}),
+                       ({"cycle": CYC8}, {"kind": "cycle", "name": "8"}),
+                       ({"release": REL}, {"kind": "release", "name": "1.0"}),
+                       ({"project": PROJECT["id"]}, {"kind": "project", "name": "Hermes"})):
+        did = ws.add_document("D", **seed)
+        assert linear_document({"action": "get", "id": did})["document"]["container"] == want
+    assert ws.writes() == [] and _requests(adapter) == 0
+
+
+def test_get_initiative_container_without_scope(pin_ctx, ws, monkeypatch):
+    """Review Focus 5: the app lacks ``initiative:read``; the client turns the FORBIDDEN
+    into an unnamed initiative container, and ``get`` still answers ``ok``."""
+    did = ws.add_document("Bets", "b", issue="RET-1")
+    real = ws.document_get
+
+    async def initiative(ref):
+        d = await real(ref)
+        return {**d, "issue": None, "container": {"kind": "initiative", "id": None,
+                                                  "name": None}}
+
+    monkeypatch.setattr(ws, "document_get", initiative)
+    out = linear_document({"action": "get", "id": did})
+    assert out["ok"] is True
+    assert out["document"]["container"] == {"kind": "initiative", "name": None}
+    assert out["document"]["issue"] is None

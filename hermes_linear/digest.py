@@ -26,6 +26,9 @@ ELLIPSIS = "…"
 
 _LABEL_OVERRIDES = {"state": "Status", "status post": "status post"}
 _QUOTED_FIELDS = {"description", "content", "status post"}
+_DOCUMENT_THREAD_FIELDS = {"comment", "reply", "mention"}  # never collapse
+_DOCUMENT_LABELS = {"comment": "Comment", "reply": "Reply", "mention": "@mention"}
+_DOCUMENT_EVENTS = {"edited": "Edited", "new": "New document", "deleted": "Deleted"}
 
 
 @dataclass
@@ -60,6 +63,8 @@ def _is_quoted(item: ContextItem) -> bool:
 
 
 def _never_collapses(item: ContextItem) -> bool:
+    if item.kind == "document":
+        return item.field in _DOCUMENT_THREAD_FIELDS
     return item.kind == "comment" or item.field == "status post"
 
 
@@ -78,7 +83,7 @@ def _group(items: Sequence[ContextItem]) -> list[_Group]:
     groups: list[_Group] = []
     by_key: dict[tuple, _Group] = {}
     for pos, it in enumerate(items):
-        key = (it.issue_id, it.kind, it.field, it.project)
+        key = (it.issue_id, it.kind, it.field, it.project, it.document)
         g = None if _never_collapses(it) else by_key.get(key)
         if g is None:
             g = _Group(item=it, new=it.new, actor=it.actor, pos=pos)
@@ -93,8 +98,24 @@ def _group(items: Sequence[ContextItem]) -> list[_Group]:
     return sorted(kept, key=lambda g: g.pos)
 
 
+def _render_document(g: _Group) -> str:
+    """One ``kind="document"`` line (spec RET-310 §3's table)."""
+    it = g.item
+    prefix = f'- [Document "{_flat(it.document)}"] '
+    actor = _flat(g.actor)
+    if it.field in _DOCUMENT_THREAD_FIELDS:
+        on = f" on {_quote(it.old)}" if it.old is not None else ""
+        suffix = f"{actor}; reply_to {_flat(it.ref)}" if it.ref is not None else actor
+        return f"{prefix}{_DOCUMENT_LABELS[it.field]}{on}: {_quote(g.new)} ({suffix})"
+    if it.field == "title":
+        return f"{prefix}Title: {_flat(it.old)} → {_flat(g.new)} ({actor})"
+    return f"{prefix}{_DOCUMENT_EVENTS.get(it.field, _label(it.field))} ({actor})"
+
+
 def _render(g: _Group) -> str:
     it = g.item
+    if it.kind == "document":
+        return _render_document(g)
     prefix = f"[Project {_flat(it.project)}] " if it.kind == "project" else ""
     label = _label(it.field)
     if it.field == "labels":

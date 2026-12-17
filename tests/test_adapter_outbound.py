@@ -1076,6 +1076,28 @@ async def test_two_adapters_hook_routes_by_turn(session_env):
         await a2.disconnect()
 
 
+async def test_rebuild_after_response_and_after_turn_end(env, session_env):
+    """RET-310 live: background subagent results run in a turn that already answered (or
+    has ended), so every linear_task_state there was dropped with its action by the I1
+    guard and the session checklist went stale. The plan rebuild is a session update, not
+    an activity (a plan write leaves a complete session complete, probed live), so it still
+    runs; the action is still dropped."""
+    a, client, gw, store, order = env
+    await _delegated(a, gw, session_env)
+    store.mark_superpowers(D_SID, D_ISSUE)
+    mid = gw.events[0].message_id
+    await a.send(D_CHAT, "All done", reply_to=mid, metadata={"notify": True})
+    n = len(client.activities)
+    _sync("linear_task_state", cid="after-response")
+    await settle(a)
+    assert _plans(client, D_SID) == [(D_SID, build_plan(SNAP, APP))]
+    await complete(a, gw.events[0])  # the turn is no longer in flight
+    _sync("linear_task_state", cid="after-end")
+    await settle(a)
+    assert len(_plans(client, D_SID)) == 2
+    assert len(client.activities) == n  # no action posted on the answered turn
+
+
 # --------------------------------------- fix round 1: no activity after response (I1)
 
 

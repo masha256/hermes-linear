@@ -758,6 +758,12 @@ class Outbound:
         """One pre/post tool call for agent session ``t.sid`` (sync, on the loop)."""
         name = str(ev.get("tool_name") or "tool")
         ident = (ev.get("task_id"), ev.get("tool_call_id") or name)
+        if phase == "finish":
+            # Before the I1 guard: a plan rebuild is a session update, not an activity, so
+            # it can't reopen an answered session (probed live, RET-310). Background
+            # subagent results run in an answered turn; dropping it there left the
+            # checklist stale until the next prompt.
+            self._superpowers_triggers(name, t, ev)
         if self._answered(t.mid):
             # I1: background-review forks, a tool interrupted by /stop, … — an action now
             # would flip the answered Linear session back to active.
@@ -767,8 +773,6 @@ class Outbound:
             log.debug("linear: tool event %s for answered turn %s dropped", name, t.mid)
             return
         self._session_link(t.sid, ev.get("session_id"))
-        if phase == "finish":
-            self._superpowers_triggers(name, t, ev)
         if name in _TODO_TOOLS:
             # A superpowers session's plan comes from the ticket (RET-308 §1.1).
             if phase == "finish" and not self._is_superpowers(t.sid):
