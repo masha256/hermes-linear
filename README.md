@@ -69,6 +69,8 @@ A write outside the ticket asks first, with **Allow once** / **Deny**:
 | Comment on, edit or @mention the agent in a document | If the document is on a delegated ticket or the agent made it from one, that ticket's next turn sees it. An @mention from an allowed user also gets a short reply in its thread, because Linear can't open a session there. See [Documents](#documents). |
 | @mention the agent in another thread on a delegated ticket | The agent answers there, in the same ticket session. |
 | @mention the agent on a ticket that isn't delegated | A one-off session for that thread only. |
+| Paste images or attach files in a message to the agent | Up to 10 files per message reach the turn as files, not links, as media does from any other Hermes channel. A file that can't be fetched shows up as one "not downloaded" line. See [Files](#files). |
+| Write agent guidance in Linear (**Settings → Agents → Additional guidance**, workspace or team) | Every turn gets it, team guidance ahead of workspace guidance, and context compression doesn't drop it. See [Agent guidance](#agent-guidance). |
 | Chat with the agent with no ticket, from Workbench or scoped to a project or team | The chat gets its own session; each turn lists the issues and projects newly attached to it, and every Linear write asks first. Linear hasn't yet been seen sending these chats to outside apps, so this is built from the API schema and the first one is logged in full. |
 | Open a delegated session in Workbench or the agent panel | Its title is `<ID> · <ticket title>`, set once when the session starts, so your own rename sticks. @mention sessions keep Linear's title. |
 | Follow a *build with hermes* session | Its checklist shows Design, Spec, Plan, each `T<n>` task and Pull request, built from the ticket, and refreshes when the agent syncs, moves a task or attaches a PR, and at the start of each turn. Other sessions, even ones where the agent attaches a PR, show the agent's todo list. |
@@ -97,9 +99,11 @@ The tools act as the Linear app, so every write is attributed to it. On failure 
 | `linear_comment` | Comment on an issue, reply in an issue or document thread (`reply_to`), resolve a thread, or edit the app's own marked comment. |
 | `linear_relation` | Add a `blocks`, `blocked_by`, `related` or `duplicate_of` relation between two issues. |
 | `linear_attach` | Upload a local file or link a URL (a GitHub PR becomes a PR attachment) to an issue, or upload a file to embed in a comment. |
+| `linear_download` | Download a Linear upload (an `uploads.linear.app` link in a description, comment or document) to a local file. See [Files](#files). |
 | `linear_session_link` | Show a link, usually the PR, on the agent session. |
 | `linear_document` | Read, create or edit a Linear document on an issue, project, team, cycle or release, or as a nested page. See [Documents](#documents). |
 | `linear_project` | Read a project, post a project update with a health status, create or edit a milestone, or add a link. |
+| `linear_initiative` | Read or list initiatives, or post an initiative update. See [Initiatives](#initiatives). |
 | `linear_lookup` | List valid teams, states, labels, users, cycles, projects or milestones. |
 | `linear_query` | Run any read-only GraphQL query. Mutations are refused. |
 | `linear_sync_spec` | Copy a committed spec file to a `Spec:` document on its ticket and put the agent's summary in the description, below the original brief. |
@@ -111,7 +115,7 @@ The tools act as the Linear app, so every write is attributed to it. On failure 
 Inside a [Linear session](https://linear.app/developers/agent-interaction) the agent writes freely to its own ticket tree and asks before touching anything else.
 
 - It writes without asking to the session ticket, its sub-tickets, and tickets and documents it created from that ticket. The plugin remembers what it created across restarts.
-- Anything else asks first: a comment, edit, relation or attachment on another issue, a create in another team or project, a document outside the tree, and every `linear_project` write (the ticket's own project included). You get an **Allow once / Deny** pick-list in the thread, and nothing is written until you allow it. `out_of_scope_writes` (`approve`, `deny` or `allow`) changes this.
+- Anything else asks first: a comment, edit, relation or attachment on another issue, a create in another team or project, a document outside the tree, and every `linear_project` and `linear_initiative` write (the ticket's own project and initiative included). You get an **Allow once / Deny** pick-list in the thread, and nothing is written until you allow it. `out_of_scope_writes` (`approve`, `deny` or `allow`) changes this.
 - *Allow once* covers that one call. If nobody answers before Hermes's `approvals.timeout`, the question stays open in the thread, and answering it later runs the call.
 - `linear_sync_spec`, `linear_sync_plan` and `linear_task_state` only work on the session ticket's tree.
 - A chat with no ticket has no tree, so every write in it asks under `out_of_scope_writes`.
@@ -163,6 +167,35 @@ The agent can write documents anywhere an app can, and it sees what people do in
 - Comments, replies, edits, renames, new documents and deletes reach the "Since your last turn" summary of the delegated ticket the document is on, and of the delegated ticket the agent made it from.
 - The agent answers in a document's comment thread with `linear_comment` (`id` is the document, `reply_to` the comment). It can't start a new inline comment, because Linear needs a text selection for that.
 - An @mention of the agent in a document comment from an allowed user gets one fixed reply in that thread: which ticket picks it up, or how to reach the agent when none does. The agent itself only sees the comment on that ticket's next turn.
+- `get` reads documents on initiatives too; the agent can't create one there.
+
+### Files
+
+Files in the message you send the agent reach its turn as files, the way media from any other Hermes channel does.
+
+- The delegation request, the comment that @mentions the agent and your replies in its thread are checked for Linear uploads: pasted images, attached files and `uploads.linear.app` links. The ticket description is not.
+- At most 10 files per message are downloaded. Each one is limited by Hermes's inbound media cap (`gateway.max_inbound_media_bytes`, 128 MiB by default).
+- A file that can't be fetched adds a line such as `[Linear file "log.txt" not downloaded: HTTP 404]` to the turn instead.
+- Files in descriptions, comments and documents the agent reads stay links; it fetches them with `linear_download`.
+
+Downloads use the app's token, only from `https://uploads.linear.app/`, and land in Hermes's media cache.
+
+### Agent guidance
+
+The guidance you write in Linear under **Settings → Agents → Additional guidance**, for the workspace and for teams, is given to the agent on every turn.
+
+- Linear sends it with session events; the plugin keeps the latest copy for each session.
+- Team guidance comes first (a sub-team before its parent), then workspace guidance. The block is capped at 8,000 characters.
+- It is added to each turn's message rather than the conversation start, so context compression doesn't drop it.
+
+### Initiatives
+
+`linear_initiative` reads initiatives and posts initiative updates.
+
+- `get` shows an initiative with its projects, sub-initiatives, documents and newest updates; `list` gives up to 50, optionally by status (`planned`, `active`, `completed`).
+- Without `initiative`, the tool uses the initiative of the session ticket's project when there is exactly one.
+- `post_update` always asks first, like every `linear_project` write.
+- It needs the `initiative:read` and `initiative:write` scopes. After upgrading, the gateway restart is all it takes: the plugin fetches a new token with them at start (tokens live only in memory), and the Linear app's settings need no change. A token without them answers `MISSING_SCOPE`.
 
 ## Requirements
 
@@ -217,7 +250,7 @@ Create **one app per Hermes profile** you want in Linear. The app's name and ico
 6. Save, then copy the **Client ID**, **Client secret**, and **Webhook signing secret**.
 7. Team access: client-credentials tokens can reach all **public** teams. To use the agent in a private team, add that team on the app's page under **Settings → Applications**.
 
-The plugin requests the scopes `read, write, app:mentionable, app:assignable`.
+The plugin requests the scopes `read, write, app:mentionable, app:assignable, initiative:read, initiative:write`.
 
 ## Expose the webhook
 
@@ -395,7 +428,7 @@ Settings live at `plugins.entries.linear.settings.<key>` in each profile's `conf
 | `public_host` | string | `""` | Public HTTPS host (optionally `:port`) that Linear reaches the listener on. Used to build and print the webhook URL (`https://<public_host>/linear/<profile>/webhook`); set by `hermes linear setup`. Empty = Tailscale name if detected. |
 | `session_url` | string | `""` | Optional link shown as **Open** on the Linear agent session, e.g. `https://hermes.example.com/sessions/{session_id}`. Empty = no link. |
 | `out_of_scope_writes` | string | `approve` | What a Linear session does when an agent tool would write to an issue outside its write scope: `approve` asks a human in Linear first, `deny` refuses (`OUT_OF_SCOPE`), `allow` writes without asking (trusted single-user setups only). Case-insensitive. |
-| `outside_session_writes` | string | `approve` | What `linear_comment`, `linear_issue_update`, `linear_issue_create`, `linear_relation`, `linear_attach` (with `id`), `linear_document` (`create`, `update`) and `linear_project` (`post_update`, `milestone`, `link`) do when called from a session that is not a Linear session (Slack, Telegram, CLI, cron): `approve` asks a human in that chat first, `deny` refuses (`NOT_LINEAR_SESSION`), `allow` writes without asking. Case-insensitive. |
+| `outside_session_writes` | string | `approve` | What `linear_comment`, `linear_issue_update`, `linear_issue_create`, `linear_relation`, `linear_attach` (with `id`), `linear_document` (`create`, `update`), `linear_project` (`post_update`, `milestone`, `link`) and `linear_initiative` (`post_update`) do when called from a session that is not a Linear session (Slack, Telegram, CLI, cron): `approve` asks a human in that chat first, `deny` refuses (`NOT_LINEAR_SESSION`), `allow` writes without asking. Case-insensitive. |
 | `default_team` | string | `""` | Base team for `linear_issue_create` without a `parent`, outside a Linear session or in a Linear chat with no ticket: UUID, key (e.g. `RET`) or name. Empty: the call must pass `team` (else `BAD_ARGS`). A `team` argument always wins, and a wrong value only matters when the default is used: then the create answers `TEAM_NOT_FOUND` with `candidates` and a `message` naming `default_team`. |
 | `default_project` | string | `""` | Base project for the same case (UUID or name). `linear_issue_create` uses it only with `default_team` (set alone, it is ignored there, with a warning in the log). A `project` argument wins, and a `team` other than `default_team` without a `project` gets no project; a wrong value only matters when it is used (`PROJECT_NOT_FOUND`, `message` naming `default_project`). Empty = no project. `linear_project` also uses it when called without `project` outside a Linear session or in a Linear chat with no ticket, with or without `default_team`. |
 | `listener_host` | string | `127.0.0.1` | Bind address of the webhook listener. Profiles with the same host and port share one listener; each profile reads its own value. |
@@ -475,19 +508,20 @@ Use `hermes -p <profile> linear …` for other profiles. The commands exist only
 
 Everything the plugin does outside Hermes itself, for a quick review before you install it.
 
-- **Network.** It calls `api.linear.app` only: GraphQL, plus `/oauth/token` for client-credentials tokens. `linear_attach` uploads files to the signed URL Linear returns, on `storage.googleapis.com`. Requests send a `hermes-linear/<version>` User-Agent. There is no telemetry.
+- **Network.** It calls Linear only: `api.linear.app` for GraphQL, plus `/oauth/token` for client-credentials tokens, and `uploads.linear.app` (with the app's token) to fetch files on session messages and for `linear_download`. `linear_attach` uploads files to the signed URL Linear returns, on `storage.googleapis.com`. Requests send a `hermes-linear/<version>` User-Agent. There is no telemetry.
 - **Listener.** One long-running HTTP listener per gateway, on `127.0.0.1:8650` by default. You expose it yourself with a tunnel or proxy.
 - **Secrets.** `LINEAR_CLIENT_SECRET` and `LINEAR_WEBHOOK_SECRET` live in the profile's `.env` and are read through Hermes. Access tokens stay in memory.
-- **Local files.** State is a SQLite database at `<HERMES_HOME>/plugin-data/linear/data.db`. `linear_attach` reads a file you name, if Hermes's media policy allows it. `linear_sync_spec` and `linear_sync_plan` read the file you name and write ticket IDs back into the plan file.
+- **Local files.** State is a SQLite database at `<HERMES_HOME>/plugin-data/linear/data.db`. `linear_attach` reads a file you name, if Hermes's media policy allows it. Downloaded Linear files go to Hermes's media cache. `linear_sync_spec` and `linear_sync_plan` read the file you name and write ticket IDs back into the plan file.
 - **Commands.** The sync tools run `git` (`log`, `status`, `rev-parse`, `remote get-url`) in the file's repo to build commit links. `hermes linear status` runs `git log` on the plugin's own checkout. `hermes linear setup` runs `tailscale status --json` (read-only) and prints, never runs, a Funnel command.
 - **Test webhook.** `hermes linear test` sends one signed test webhook to your public webhook URL.
 
 ## Limitations
 
 - Webhooks only; there is no polling mode, so Linear must be able to reach your listener.
-- Initiatives, customers and project-level agent sessions are not handled, initiative documents included.
+- Customers and project-level agent sessions are not handled. Initiatives are readable and updatable (`linear_initiative`); initiative documents are readable but not created.
 - Document activity reaches only the delegated ticket the document is on and the delegated ticket the agent made it from. A document @mention from an allowed user gets a reply, not a session, and an @mention typed in a document's body isn't seen.
-- Files pasted inline into Linear comments or descriptions still appear to the agent as links; issue attachments are listed by `linear_issue_get` (and can be added with `linear_attach`).
+- Only the message sent to the agent has its files downloaded automatically. Files in descriptions, comments and documents stay links until the agent fetches them with `linear_download`; issue attachments are listed by `linear_issue_get` (and can be added with `linear_attach`).
+- `linear_download` returns a path on the gateway host; with a docker/ssh/modal terminal backend the agent may not be able to open it.
 - It needs the default `plugins.isolation: in_process`. Under `plugins.isolation: host` Hermes doesn't load it, because gateway platform adapters must run in the Hermes process.
 
 ## Development

@@ -196,6 +196,14 @@ CREATE TABLE IF NOT EXISTS chat_context (
     shown_at         REAL NOT NULL,
     PRIMARY KEY (agent_session_id, entry_key)
 );
+
+-- Linear agent guidance per agent session (RET-311 §3.1): ``rules`` is the JSON list of
+-- normalised rules (``guidance.normalise``); ``updated_at`` ISO-8601 UTC.
+CREATE TABLE IF NOT EXISTS session_guidance (
+    agent_session_id TEXT PRIMARY KEY,
+    rules            TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
 """
 
 # Approval requests older than this are pruned on ``put_request`` and never taken.
@@ -589,6 +597,22 @@ class Store:
             self._write(lambda: self.conn.executemany(
                 "INSERT OR IGNORE INTO chat_context (agent_session_id, entry_key, shown_at) "
                 "VALUES (?, ?, ?)", rows))
+
+    # session guidance (RET-311 §3.1) -------------------------------------
+
+    def set_guidance(self, agent_session_id: str, rules: list[dict]) -> None:
+        """Replace the guidance rules stored for ``agent_session_id``."""
+        updated = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self._write(lambda: self.conn.execute(
+            "INSERT OR REPLACE INTO session_guidance (agent_session_id, rules, updated_at) "
+            "VALUES (?, ?, ?)", (agent_session_id, json.dumps(rules), updated)))
+
+    def guidance(self, agent_session_id: str) -> list[dict] | None:
+        """The rules stored for ``agent_session_id``; ``None`` if never stored."""
+        with self._lock:
+            r = self._one("SELECT rules FROM session_guidance WHERE agent_session_id = ?",
+                          (agent_session_id,))
+        return None if r is None else json.loads(r["rules"])
 
     # turns ---------------------------------------------------------------
 

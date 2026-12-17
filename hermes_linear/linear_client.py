@@ -1,7 +1,8 @@
 """Async Linear GraphQL client using OAuth client-credentials app tokens.
 
-Self-contained (aiohttp + stdlib only; no Hermes imports). Never logs or
-embeds tokens/secrets in exceptions.
+aiohttp + stdlib, plus Hermes's ``gateway.platforms.base`` (the inbound media cap reader for
+upload downloads) and this plugin's ``uploads`` module (upload URL checks, timeout, size
+errors). Never logs or embeds tokens/secrets in exceptions.
 """
 
 from __future__ import annotations
@@ -9,17 +10,21 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 import aiohttp
+from gateway.platforms.base import read_httpx_body_with_limit
 
+from . import uploads as _uploads
 from .constants import PLUGIN_VERSION, TOKEN_RENEW_MARGIN_S, UPLOAD_PUT_TIMEOUT_S, WRITE_RETRIES
 
 log = logging.getLogger(__name__)
 
-SCOPES = "read,write,app:mentionable,app:assignable"
+SCOPES = "read,write,app:mentionable,app:assignable,initiative:read,initiative:write"
 _HTTP_TIMEOUT_S = 30
 _MAX_RETRY_AFTER_S = 60.0
 _DEFAULT_RETRY_AFTER_S = 1.0
@@ -28,6 +33,10 @@ _RATELIMIT_CODE = "RATELIMITED"
 #: Linear answers an unknown entity with a GraphQL error (``INPUT_ERROR``, HTTP 200)
 #: whose message starts with this (live probe); the client reports it as ``NOT_FOUND``.
 _NOT_FOUND_PREFIX = "Entity not found"
+#: Linear's ``FORBIDDEN`` for a token without the initiative scopes names them in its
+#: message ("Invalid scope: `initiative:read` or `initiative:write` required …", live
+#: probe); the client reports it as ``MISSING_SCOPE`` (RET-311 spec §4.2).
+_INITIATIVE_SCOPE_RE = re.compile(r"initiative:(?:read|write)")
 _PAGE_SIZE = 250
 #: Upper bound on nodes read by a paged query (comments, labels).
 PAGE_CAP = 2000
@@ -321,8 +330,9 @@ _UPLOAD_CACHE_CONTROL = "public, max-age=31536000"
 # -- documents and projects (RET-122 spec §1; live probes 2026-11-25) ------
 
 # ``id`` is a UUID or a ``slugId``; an unknown one is ``Entity not found: Document``.
-# ``initiative`` is never selected here: reading it needs ``initiative:read``, which the app
-# lacks (FORBIDDEN); ``QUERY_DOCUMENT_INITIATIVE`` reads it best-effort (RET-310 §9).
+# ``initiative`` is never selected here: a token without ``initiative:read`` (one that
+# predates the scopes) would fail the whole read; ``QUERY_DOCUMENT_INITIATIVE`` reads it
+# separately (RET-310 §9, RET-311 §4.3).
 QUERY_DOCUMENT_GET = """query DocumentGet($id: String!) {
   document(id: $id) {
     id slugId documentContentId title url content updatedAt
@@ -419,6 +429,42 @@ MUTATION_PROJECT_LINK_CREATE = """mutation EntityExternalLinkCreate(
   entityExternalLinkCreate(input: $input) { success entityExternalLink { id } }
 }"""
 
+# -- initiatives (RET-311 spec §4; field names from the SDL) ---------------
+# Every read needs ``initiative:read`` (a token without it: MISSING_SCOPE, see ``gql``).
+
+QUERY_INITIATIVES = """query Initiatives($after: String) {
+  initiatives(first: 250, after: $after) {
+    nodes { id name status health targetDate owner { name } }
+    pageInfo { hasNextPage endCursor }
+  }
+}"""
+
+# ``content`` is the long overview, ``description`` the short summary. As for projects,
+# ``updates`` 0 drops the updates connection with ``@include`` (Linear refuses ``first: 0``).
+QUERY_INITIATIVE_DETAIL = """query InitiativeDetail($id: String!, $updates: Int!,
+    $withUpdates: Boolean!) {
+  initiative(id: $id) {
+    id name url status health targetDate content description
+    owner { name }
+    parentInitiative { id name }
+    subInitiatives(first: 250) { nodes { id name status } }
+    projects(first: 250) { nodes { id name status { name } } }
+    documents(first: 250) { nodes { id title url } }
+    initiativeUpdates(first: $updates, orderBy: createdAt) @include(if: $withUpdates) {
+      nodes { id createdAt health body url user { name } }
+    }
+  }
+}"""
+
+QUERY_PROJECT_INITIATIVES = """query ProjectInitiatives($id: String!) {
+  project(id: $id) { initiatives(first: 250) { nodes { id name } } }
+}"""
+
+MUTATION_INITIATIVE_UPDATE_CREATE = """mutation InitiativeUpdateCreate(
+    $input: InitiativeUpdateCreateInput!) {
+  initiativeUpdateCreate(input: $input) { success initiativeUpdate { id url } }
+}"""
+
 #: The only ``DocumentUpdateInput`` / ``ProjectMilestoneUpdateInput`` fields the client sends.
 DOCUMENT_UPDATE_FIELDS = frozenset({"title", "content"})
 MILESTONE_UPDATE_FIELDS = frozenset({"name", "description", "targetDate"})
@@ -487,6 +533,7 @@ class LinearClient:
         client_secret: Callable[[], str],
         *,
         base_url: str = "https://api.linear.app",
+        upload_base: str = "https://uploads.linear.app",
         session: aiohttp.ClientSession | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
@@ -494,6 +541,7 @@ class LinearClient:
         self._client_id = client_id
         self._client_secret = client_secret
         self._base = base_url.rstrip("/")
+        self._upload_base = upload_base.rstrip("/")
         self._session = session
         self._own_session = session is None
         self._clock = clock
@@ -610,6 +658,8 @@ class LinearClient:
             if code is not None or message:
                 if message.startswith(_NOT_FOUND_PREFIX):
                     code = "NOT_FOUND"  # Linear's INPUT_ERROR for an unknown entity
+                elif code == "FORBIDDEN" and _INITIATIVE_SCOPE_RE.search(message):
+                    code = "MISSING_SCOPE"  # a token that predates the initiative scopes
                 raise LinearError(message, code=code, status=status, detail=detail)
             if status >= 400 or not isinstance(body, dict) or not isinstance(body.get("data"), dict):
                 raise LinearError(f"unexpected GraphQL response (HTTP {status})", status=status)
@@ -1087,6 +1137,60 @@ class LinearClient:
             raise UploadError(status)
         return str(up["assetUrl"])
 
+    async def _get_upload(self, url: str, token: str) -> tuple[int, bytes, str | None, str | None]:
+        try:
+            async with self._http().get(
+                url,
+                headers={"Authorization": f"Bearer {token}", "User-Agent": self._ua()},
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=_uploads.UPLOAD_TIMEOUT_S),
+            ) as resp:
+                if resp.status != 200:
+                    return resp.status, b"", None, None
+                try:
+                    data = await read_httpx_body_with_limit(
+                        resp, media_type="Linear upload", body=resp.content.iter_chunked(65536))
+                except ValueError:
+                    raise _uploads.too_large(_uploads.declared_over_cap(resp.headers)) from None
+                ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                disp = resp.content_disposition
+                return 200, data, ctype or None, (disp.filename if disp else None) or None
+        except asyncio.TimeoutError:
+            raise _uploads.UploadError("DOWNLOAD_FAILED", "timed out") from None
+        except aiohttp.ClientError as exc:
+            raise _uploads.UploadError("DOWNLOAD_FAILED",
+                                       f"network error ({type(exc).__name__})") from None
+
+    async def fetch_upload(self, url: str) -> tuple[bytes, str | None, str | None]:
+        """GET an ``uploads.linear.app`` file with the app token (RET-311 spec §1.2):
+        ``(data, content type without parameters, content-disposition file name)``.
+
+        The URL's path (never its query: the webhook's ``signature``) is requested from
+        ``upload_base`` with the bearer token, renewed once on 401 as ``gql`` does, no
+        redirects followed and a total ``UPLOAD_TIMEOUT_S``; the body is read under Hermes's
+        inbound media cap. Raises ``uploads.UploadError`` (``BAD_URL``, ``TOO_LARGE``,
+        ``DOWNLOAD_FAILED`` with ``HTTP <status>`` for any non-200, a 3xx included)."""
+        if not _uploads.is_upload_url(url):
+            raise _uploads.UploadError("BAD_URL", f"not a {_uploads.UPLOAD_HOST} URL")
+        target = self._upload_base + urlsplit(url).path
+        renewed = False
+        while True:
+            try:
+                tok = await self.token()
+            except LinearError as exc:
+                raise _uploads.UploadError("DOWNLOAD_FAILED", str(exc)) from None
+            status, data, ctype, filename = await self._get_upload(target, tok)
+            if status == 401 and not renewed:
+                renewed = True
+                try:
+                    await self._renew_after_401(tok)
+                except LinearError as exc:
+                    raise _uploads.UploadError("DOWNLOAD_FAILED", str(exc)) from None
+                continue
+            if status != 200:
+                raise _uploads.UploadError("DOWNLOAD_FAILED", f"HTTP {status}")
+            return data, ctype, filename
+
     @staticmethod
     def _attachment(data: dict, field: str) -> dict:
         att = LinearClient._require_success(data, field).get("attachment")
@@ -1155,12 +1259,13 @@ class LinearClient:
         return found or ref("personal", d.get("personalUser"), lambda n: n.get("name"))
 
     async def _initiative(self, doc_id: str) -> dict | None:
-        """Best-effort initiative container: the app lacks ``initiative:read``, so a
-        ``FORBIDDEN`` is an initiative it cannot name (no other container is left)."""
+        """The document's initiative container, named (``initiative:read``, RET-311 §4.3).
+        A token that predates the initiative scopes (``MISSING_SCOPE``, or Linear's plain
+        ``FORBIDDEN``) gives an initiative it cannot name (no other container is left)."""
         try:
             data = await self.gql(QUERY_DOCUMENT_INITIATIVE, {"id": doc_id})
         except LinearError as exc:
-            if exc.code == "FORBIDDEN":
+            if exc.code in ("FORBIDDEN", "MISSING_SCOPE"):
                 return {"kind": "initiative", "id": None, "name": None}
             raise
         n = (data.get("document") or {}).get("initiative")
@@ -1345,3 +1450,70 @@ class LinearClient:
         data = await self.gql(MUTATION_PROJECT_LINK_CREATE, {"input": {
             "projectId": project_id, "url": url, "label": url if label is None else label}})
         return {"id": self._payload(data, "entityExternalLinkCreate", "entityExternalLink")["id"]}
+
+    # -- initiatives (RET-311 spec §4) -------------------------------------
+
+    async def initiatives(self) -> list[dict]:
+        """``[{id, name, status, health, owner, target_date}]``: the workspace's initiatives
+        (every page), ordered by name (case-insensitive); ``owner`` is a name."""
+        nodes = await self._paged(QUERY_INITIATIVES, {}, lambda d: d.get("initiatives"))
+        rows = [{"id": n["id"], "name": n.get("name") or "", "status": n.get("status"),
+                 "health": n.get("health"), "owner": (n.get("owner") or {}).get("name"),
+                 "target_date": n.get("targetDate")} for n in nodes]
+        return sorted(rows, key=lambda r: r["name"].casefold())
+
+    async def initiative_detail(self, initiative_id: str, updates: int) -> dict:
+        """``{id, name, url, status, health, owner, target_date, description, parent,
+        sub_initiatives, projects, documents, updates}`` (spec §4.2 ``get``). ``owner`` is
+        a name; ``description`` the overview (``content``), else the short summary;
+        ``parent`` ``{id, name}`` or None; projects carry ``status`` (its name); ``updates``
+        are the newest ``updates`` ``{id, body, health, author, created_at, url}``, newest
+        first (sorted here). A null initiative is ``NOT_FOUND``."""
+        data = await self.gql(QUERY_INITIATIVE_DETAIL, {
+            "id": initiative_id, "updates": max(updates, 1), "withUpdates": updates > 0})
+        n = data.get("initiative")
+        if not isinstance(n, dict) or not n.get("id"):
+            raise LinearError("initiative not found", code="NOT_FOUND")
+        ups = sorted(self._nodes(n.get("initiativeUpdates")),
+                     key=lambda u: u.get("createdAt") or "", reverse=True)[:max(updates, 0)]
+        parent = n.get("parentInitiative")
+        return {
+            "id": n["id"], "name": n.get("name") or "", "url": n.get("url"),
+            "status": n.get("status"), "health": n.get("health"),
+            "owner": (n.get("owner") or {}).get("name"), "target_date": n.get("targetDate"),
+            "description": n.get("content") or n.get("description") or "",
+            "parent": ({"id": parent.get("id"), "name": parent.get("name")}
+                       if isinstance(parent, dict) else None),
+            "sub_initiatives": [{"id": s.get("id"), "name": s.get("name") or "",
+                                 "status": s.get("status")}
+                                for s in self._nodes(n.get("subInitiatives"))],
+            "projects": [{"id": p.get("id"), "name": p.get("name") or "",
+                          "status": (p.get("status") or {}).get("name")}
+                         for p in self._nodes(n.get("projects"))],
+            "documents": self._doc_rows(n.get("documents")),
+            "updates": [{"id": u.get("id"), "body": u.get("body") or "",
+                         "health": u.get("health"), "author": (u.get("user") or {}).get("name"),
+                         "created_at": u.get("createdAt"), "url": u.get("url")}
+                        for u in ups],
+        }
+
+    async def project_initiatives(self, project_id: str) -> list[dict]:
+        """``[{id, name}]``: the initiatives the project belongs to (first 250). A null
+        project is ``NOT_FOUND``."""
+        data = await self.gql(QUERY_PROJECT_INITIATIVES, {"id": project_id})
+        p = data.get("project")
+        if not isinstance(p, dict):
+            raise LinearError("project not found", code="NOT_FOUND")
+        return [{"id": n["id"], "name": n.get("name") or ""}
+                for n in self._nodes(p.get("initiatives")) if n.get("id")]
+
+    async def initiative_update_create(self, initiative_id: str, body: str,
+                                       health: str | None) -> dict:
+        """``initiativeUpdateCreate``; ``health`` (``onTrack | atRisk | offTrack``) is left
+        out of the input when ``None``. Returns ``{id, url}``. Not idempotent."""
+        inp: dict[str, Any] = {"initiativeId": initiative_id, "body": body}
+        if health is not None:
+            inp["health"] = health
+        data = await self.gql(MUTATION_INITIATIVE_UPDATE_CREATE, {"input": inp})
+        upd = self._payload(data, "initiativeUpdateCreate", "initiativeUpdate")
+        return {"id": upd["id"], "url": upd.get("url")}

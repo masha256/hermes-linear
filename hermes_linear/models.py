@@ -10,7 +10,10 @@ adapter; each one describes a single action to take for an incoming event.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Union
+from typing import TYPE_CHECKING, Union
+
+if TYPE_CHECKING:  # uploads imports Hermes; this module must not
+    from .uploads import Upload
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,8 @@ class StartTurn:
     text: str
     first_turn: bool
     ack: str
+    # RET-311 §1.1: the files the message carries (``uploads.Upload``), fetched at hand-off.
+    uploads: tuple[Upload, ...] = ()
 
 
 @dataclass(frozen=True)

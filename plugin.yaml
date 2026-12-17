@@ -30,10 +30,13 @@ provides_tools:
   - linear_lookup
   - linear_project
   - linear_document
+  - linear_download
+  - linear_initiative
 provides_hooks:
   - pre_tool_call
   - post_tool_call
   - transform_tool_result
+  - pre_llm_call
 requires_env:
   - name: LINEAR_CLIENT_SECRET
     description: "Linear OAuth app client secret (used for client-credentials tokens)"

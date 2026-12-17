@@ -6,7 +6,8 @@ one at a time. The engine talks to the adapter only through injected callables
 (see ``TurnEngine.__init__``), so it holds no reference to the adapter.
 
 Lifecycle of a turn: queued -> in flight (``_dispatch`` task: wait for the ack,
-fold the digest, snapshot) -> handed off (``handle_message``) -> admitted
+fold the digest, snapshot, fetch the message's uploads) -> handed off
+(``handle_message``) -> admitted
 (``on_processing_start``) -> complete (``on_processing_complete``) -> draining
 (until the base's processing task has finished and dropped its session guard)
 -> the next turn is released. A turn that is refused, never admitted, fails
@@ -28,12 +29,13 @@ from typing import Any, Awaitable, Callable, Optional
 
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 
-from . import chat_context, constants, renderer
+from . import chat_context, constants, renderer, uploads
 from .constants import ACK_TIMEOUT_S, PAYLOAD_LOG_CAP, SNAPSHOT_DESCRIPTION
 from .digest import fold
 from .models import StartTurn
 from .router import message_id as make_message_id
 from .store import Store
+from .uploads import MAX_TURN_UPLOADS, Fetched, Upload, UploadError
 
 log = logging.getLogger(__name__)
 
@@ -117,6 +119,7 @@ class TurnEngine:
         on_stop_unsettled: Callable[[Turn], None] = lambda turn: None,
         on_safety_expired: Callable[[Turn], None] = lambda turn: None,
         linear: Callable[[], Any] = lambda: None,
+        fetch_upload: Callable[[Upload], Awaitable[Fetched]] | None = None,
     ) -> None:
         self._handle_message = handle_message
         self._build_source = build_source
@@ -132,6 +135,8 @@ class TurnEngine:
         self._on_stop_unsettled = on_stop_unsettled  # posts Stopped. (outbound)
         self._on_safety_expired = on_safety_expired  # posts the timeout error (outbound)
         self._linear = linear  # the LinearClient (chat-context reads, RET-309 §5)
+        # RET-311 §1.3 (Ruling R1): downloads one upload; default goes through the client.
+        self._fetch_upload = fetch_upload or (lambda u: uploads.fetch(self._linear(), u))
         self._context_logged: set[str] = set()  # chats whose first context read is logged
         self.queues: dict[Key, deque[Turn]] = {}
         self.inflight: dict[Key, Turn] = {}
@@ -295,11 +300,17 @@ class TurnEngine:
                     text = f"{text}\n\n{snapshot_block(snap)}"
         store.record_turn(turn.mid, d.agent_session_id, d.chat_id, d.thread_id)
         self.last_outcome.pop(key, None)
+        media, notes = await self._fetch_uploads(turn.mid, d.uploads)
+        if notes:
+            text = "\n".join(notes) + f"\n\n{text}"
         source = self._build_source(chat_id=d.chat_id, chat_type="dm", user_id=d.user_id,
                                     user_name=d.user_name, thread_id=d.thread_id,
                                     message_id=turn.mid)
         event = MessageEvent(text=text, source=source, message_id=turn.mid, user_id=d.user_id,
-                             user_name=d.user_name, allow_gateway_control=False)
+                             user_name=d.user_name, allow_gateway_control=False,
+                             media_urls=[f.path for f in media],
+                             media_types=[f.mime for f in media],
+                             media_filenames=[f.name for f in media])
         # The exact key the base derives for this event (``_event_session_key``), captured
         # before hand-off: tool hooks may fire before handle_message returns.
         turn.session_key = self._session_key_of(event)
@@ -323,6 +334,42 @@ class TurnEngine:
             store.mark_chat_context(d.agent_session_id, turn.context_keys)
         if d.first_turn and ticket_session and turn.human:
             await self._auto_start(d, snap)
+
+    async def _fetch_uploads(self, mid: str,
+                             ups: tuple[Upload, ...]) -> tuple[list[Fetched], list[str]]:
+        """RET-311 §1.3: fetch the first ``MAX_TURN_UPLOADS`` of ``ups`` concurrently, at most
+        ``UPLOAD_CONCURRENCY`` at a time (each download is buffered up to the media cap).
+        Returns the fetched files in order and the turn's failure/overflow lines. Called
+        after the ack wait, so a slow download never delays Linear's acknowledgement."""
+        if not ups:
+            return [], []
+        batch = ups[:MAX_TURN_UPLOADS]
+        gate = asyncio.Semaphore(uploads.UPLOAD_CONCURRENCY)
+
+        async def bounded(up: Upload) -> Fetched:
+            async with gate:
+                return await self._fetch_upload(up)
+
+        results = await asyncio.gather(*(bounded(u) for u in batch), return_exceptions=True)
+        media: list[Fetched] = []
+        notes: list[str] = []
+        for up, res in zip(batch, results):
+            if isinstance(res, Fetched):
+                media.append(res)
+                continue
+            if not isinstance(res, UploadError):  # a child's own cancel included
+                log.warning("linear: turn %s: upload fetch failed: %s", mid,
+                            type(res).__name__)
+                res = UploadError("DOWNLOAD_FAILED", f"download failed ({type(res).__name__})")
+            name = up.name or uploads._last_segment(up.url)
+            log.info('linear: turn %s: file "%s" not downloaded: %s', mid, name, res.reason)
+            notes.append(f'[Linear file "{name}" not downloaded: {res.reason}]')
+        if len(ups) > MAX_TURN_UPLOADS:
+            notes.append(f"[{len(ups) - MAX_TURN_UPLOADS} more Linear files not downloaded: "
+                         f"at most {MAX_TURN_UPLOADS} per message]")
+        log.info("linear: turn %s: %d files attached, %d not downloaded", mid, len(media),
+                 len(ups) - len(media))
+        return media, notes
 
     async def _chat_context(self, store: Store, sid: str) -> tuple[str, list[str]]:
         """RET-309 §5: the block of entries newly attached to chat ``sid`` and their keys.

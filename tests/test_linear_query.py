@@ -169,7 +169,8 @@ def test_graphql_error_message_cut_at_1000_chars(pin_ctx, stub):
 
 
 @pytest.mark.parametrize("code", [
-    "RATELIMITED", "NOT_FOUND", "UNAUTHENTICATED", "AUTHENTICATION_ERROR", "FORBIDDEN", "NETWORK"])
+    "RATELIMITED", "NOT_FOUND", "UNAUTHENTICATED", "AUTHENTICATION_ERROR", "FORBIDDEN", "NETWORK",
+    "MISSING_SCOPE"])
 def test_known_codes_keep_code(pin_ctx, stub, code):
     stub.fail = LinearError(f"{code} happened", code=code)
     assert linear_query({"query": "{ a }"}) == {"ok": False, "error": code,

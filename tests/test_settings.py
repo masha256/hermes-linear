@@ -259,7 +259,7 @@ def test_decision_models_frozen_with_fields():
 
     assert [f.name for f in dataclasses.fields(StartTurn)] == [
         "agent_session_id", "activity_id", "issue_id", "chat_id", "thread_id",
-        "user_id", "user_name", "text", "first_turn", "ack",
+        "user_id", "user_name", "text", "first_turn", "ack", "uploads",
     ]
     assert [f.name for f in dataclasses.fields(ContextItem)] == [
         "issue_id", "kind", "field", "old", "new", "actor", "at", "project", "document", "ref",

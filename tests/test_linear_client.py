@@ -56,7 +56,7 @@ async def test_token_client_credentials_basic_auth(fake, client):
     (call,) = fake.token_calls()
     assert call.form == {
         "grant_type": "client_credentials",
-        "scope": "read,write,app:mentionable,app:assignable",
+        "scope": "read,write,app:mentionable,app:assignable,initiative:read,initiative:write",
     }
     expected = base64.b64encode(b"cid:s3cret").decode()
     assert call.headers["Authorization"] == f"Basic {expected}"
@@ -1692,3 +1692,161 @@ async def test_briefs_without_ids_make_no_request(fake, client):
     assert await client.issues_brief([]) == {}
     assert await client.projects_brief([]) == {}
     assert fake.gql_calls() == []
+
+
+# -- initiatives (RET-311 spec §4; RET-354) ------------------------------
+
+
+async def test_scopes_include_initiatives(fake, client):
+    from hermes_linear import linear_client, setup_cli
+    await client.token()
+    (call,) = fake.token_calls()
+    assert call.form["scope"] == (
+        "read,write,app:mentionable,app:assignable,initiative:read,initiative:write")
+    assert linear_client.SCOPES == call.form["scope"]
+    assert setup_cli.SCOPES == (
+        "read, write, app:mentionable, app:assignable, initiative:read, initiative:write")
+
+
+SCOPE_FORBIDDEN = {"data": None, "errors": [{
+    "message": "Invalid scope: `initiative:read` or `initiative:write` required for app user "
+               "to read initiative data",
+    "extensions": {"code": "FORBIDDEN"}}]}
+
+
+async def test_missing_initiative_scope_maps(fake, client):
+    """A FORBIDDEN naming the initiative scope is ``MISSING_SCOPE``; any other FORBIDDEN
+    keeps its code."""
+    fake.on("Initiatives", SCOPE_FORBIDDEN,
+            {"errors": [{"message": "Forbidden", "extensions": {"code": "FORBIDDEN"}}]})
+    with pytest.raises(LinearError) as ei:
+        await client.initiatives()
+    assert ei.value.code == "MISSING_SCOPE" and "initiative:read" in str(ei.value)
+    with pytest.raises(LinearError) as ei:
+        await client.initiatives()
+    assert ei.value.code == "FORBIDDEN"
+
+
+async def test_initiatives_all_pages_by_name(fake, client):
+    def node(i, name, **kw):
+        return {"id": i, "name": name, "status": "Active", "health": None, "targetDate": None,
+                "owner": None, **kw}
+    fake.on("Initiatives",
+            {"data": {"initiatives": {"nodes": [node("n2", "beta"), node(
+                "n1", "Alpha", status="Planned", health="atRisk", targetDate="2027-03-31",
+                owner={"name": "Mike"})],
+                "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}}},
+            {"data": {"initiatives": {"nodes": [node("n3", "Gamma", status="Completed")],
+                                      "pageInfo": {"hasNextPage": False, "endCursor": None}}}})
+    assert await client.initiatives() == [
+        {"id": "n1", "name": "Alpha", "status": "Planned", "health": "atRisk",
+         "owner": "Mike", "target_date": "2027-03-31"},
+        {"id": "n2", "name": "beta", "status": "Active", "health": None, "owner": None,
+         "target_date": None},
+        {"id": "n3", "name": "Gamma", "status": "Completed", "health": None, "owner": None,
+         "target_date": None}]
+    first, second = fake.gql_calls("Initiatives")
+    assert first.variables == {"after": None} and second.variables == {"after": "c1"}
+    q = _q(first)
+    for field in ("initiatives(first: 250, after: $after)", "status", "health", "targetDate",
+                  "owner { name }", "pageInfo { hasNextPage endCursor }"):
+        assert field in q
+
+
+INITIATIVE_NODE = {
+    "id": "n1", "name": "Q1 bets", "url": "https://linear.app/x/initiative/q1-bets",
+    "status": "Active", "health": "onTrack", "targetDate": "2027-03-31",
+    "owner": {"name": "Mike"}, "content": "The long overview", "description": "short",
+    "parentInitiative": {"id": "n0", "name": "2027"},
+    "subInitiatives": {"nodes": [{"id": "n5", "name": "Sub", "status": "Planned"}]},
+    "projects": {"nodes": [{"id": "p1", "name": "Hermes", "status": {"name": "Started"}},
+                           {"id": "p2", "name": "Orion", "status": None}]},
+    "documents": {"nodes": [{"id": "d1", "title": "Brief", "url": "https://e.test/d1"}]},
+    "initiativeUpdates": {"nodes": [
+        {"id": "u1", "createdAt": "2026-11-01T00:00:00.000Z", "health": "onTrack",
+         "body": "old", "url": "https://e.test/u1", "user": {"name": "Mike"}},
+        {"id": "u2", "createdAt": "2026-12-01T00:00:00.000Z", "health": "atRisk",
+         "body": "new", "url": "https://e.test/u2", "user": None}]},
+}
+
+
+async def test_initiative_detail_shape(fake, client):
+    fake.on("InitiativeDetail", {"data": {"initiative": INITIATIVE_NODE}},
+            {"data": {"initiative": {**INITIATIVE_NODE, "content": None, "owner": None,
+                                     "parentInitiative": None, "initiativeUpdates": None}}})
+    assert await client.initiative_detail("n1", 3) == {
+        "id": "n1", "name": "Q1 bets", "url": INITIATIVE_NODE["url"], "status": "Active",
+        "health": "onTrack", "owner": "Mike", "target_date": "2027-03-31",
+        "description": "The long overview", "parent": {"id": "n0", "name": "2027"},
+        "sub_initiatives": [{"id": "n5", "name": "Sub", "status": "Planned"}],
+        "projects": [{"id": "p1", "name": "Hermes", "status": "Started"},
+                     {"id": "p2", "name": "Orion", "status": None}],
+        "documents": [{"id": "d1", "title": "Brief", "url": "https://e.test/d1"}],
+        "updates": [  # newest first, whatever Linear's order
+            {"id": "u2", "body": "new", "health": "atRisk", "author": None,
+             "created_at": "2026-12-01T00:00:00.000Z", "url": "https://e.test/u2"},
+            {"id": "u1", "body": "old", "health": "onTrack", "author": "Mike",
+             "created_at": "2026-11-01T00:00:00.000Z", "url": "https://e.test/u1"}],
+    }
+    (call,) = fake.gql_calls("InitiativeDetail")
+    assert call.variables == {"id": "n1", "updates": 3, "withUpdates": True}
+    q = _q(call)
+    for field in ("initiative(id: $id)", "url", "status", "health", "targetDate",
+                  "owner { name }", "content", "description", "parentInitiative { id name }",
+                  "subInitiatives(first: 250) { nodes { id name status } }",
+                  "projects(first: 250) { nodes { id name status { name } } }",
+                  "documents(first: 250) { nodes { id title url } }",
+                  "initiativeUpdates(first: $updates, orderBy: createdAt) "
+                  "@include(if: $withUpdates)",
+                  "user { name }"):
+        assert field in q, field
+    other = await client.initiative_detail("n1", 0)
+    assert other["description"] == "short"  # no overview: the short summary
+    assert (other["owner"], other["parent"], other["updates"]) == (None, None, [])
+    assert fake.gql_calls("InitiativeDetail")[1].variables == {
+        "id": "n1", "updates": 1, "withUpdates": False}
+
+
+async def test_initiative_detail_null_is_not_found(fake, client):
+    fake.on("InitiativeDetail", {"data": {"initiative": None}})
+    with pytest.raises(LinearError) as ei:
+        await client.initiative_detail("n-404", 3)
+    assert ei.value.code == "NOT_FOUND"
+
+
+async def test_project_initiatives(fake, client):
+    fake.on("ProjectInitiatives",
+            {"data": {"project": {"initiatives": {"nodes": [{"id": "n1", "name": "Q1"}]}}}},
+            {"data": {"project": None}})
+    assert await client.project_initiatives("p-1") == [{"id": "n1", "name": "Q1"}]
+    (call,) = fake.gql_calls("ProjectInitiatives")
+    assert call.variables == {"id": "p-1"}
+    assert "project(id: $id) { initiatives(first: 250) { nodes { id name } } }" in _q(call)
+    with pytest.raises(LinearError) as ei:
+        await client.project_initiatives("p-404")
+    assert ei.value.code == "NOT_FOUND"
+
+
+async def test_initiative_update_create_input(fake, client):
+    ok = {"data": {"initiativeUpdateCreate": {
+        "success": True, "initiativeUpdate": {"id": "iu1", "url": "https://e.test/iu1"}}}}
+    fake.on("InitiativeUpdateCreate", ok, ok)
+    assert await client.initiative_update_create("n1", "All good", "onTrack") == {
+        "id": "iu1", "url": "https://e.test/iu1"}
+    await client.initiative_update_create("n1", "Body", None)
+    first, second = fake.gql_calls("InitiativeUpdateCreate")
+    assert first.variables == {"input": {"initiativeId": "n1", "body": "All good",
+                                         "health": "onTrack"}}
+    assert second.variables == {"input": {"initiativeId": "n1", "body": "Body"}}
+    assert ("initiativeUpdateCreate(input: $input) { success initiativeUpdate { id url } }"
+            in _q(first))
+
+
+async def test_document_initiative_missing_scope_is_unnamed(fake, client):
+    """Ruling R2: on a token that predates the scopes the document read still answers,
+    with an unnamed initiative container."""
+    fake.on("DocumentGet", {"data": {"document": DOC_FULL}})
+    fake.on("DocumentsFiltered", PAGES_NONE)
+    fake.on("DocumentInitiative", SCOPE_FORBIDDEN)
+    got = await client.document_get("x")
+    assert got["container"] == {"kind": "initiative", "id": None, "name": None}

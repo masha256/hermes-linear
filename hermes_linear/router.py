@@ -1,7 +1,8 @@
 """Webhook router: turn a verified Linear webhook payload into decisions.
 
 Spec §6.1–6.4. ``route`` is pure apart from ``ctx.allowed`` and store calls:
-no network, no Hermes imports. It records sessions and ticket placeholders
+no network and no Hermes calls (``uploads`` is imported for its parser only). It records
+sessions and ticket placeholders
 (events may arrive before ``Issue create``) and fills name caches, but never
 changes a ticket's mode itself — that is what ``SetMode`` decisions are for;
 the adapter applies decisions in order before routing the next event.
@@ -32,6 +33,7 @@ from typing import Any
 
 from .access import REFUSAL_TEXT
 from .constants import DELEGATION_WAIT_S, DESCRIPTION_SNIPPET, PAYLOAD_LOG_CAP
+from .guidance import normalise as normalise_guidance
 from .models import (
     AddContext,
     AwaitDelegation,
@@ -51,6 +53,8 @@ from .models import (
 )
 from .presentation import GITHUB_PR_RE, session_title
 from .store import SessionRow, Store, Ticket
+from .uploads import find as find_uploads
+from .uploads import strip_elements
 
 log = logging.getLogger(__name__)
 
@@ -200,11 +204,25 @@ def _session_key(row: SessionRow | None, ticket: Ticket) -> tuple[str, str | Non
 # --------------------------------------------------- AgentSessionEvent
 
 
+def _log_activity_metadata(sid: Any, action: Any, activity: dict) -> None:
+    """RET-311 §1.4: the activity's ``sourceMetadata`` / ``contextualMetadata`` at INFO,
+    capped at ``PAYLOAD_LOG_CAP``, only when either is present (non-null)."""
+    source = activity.get("sourceMetadata")
+    contextual = activity.get("contextualMetadata")
+    if source is None and contextual is None:
+        return
+    meta = (f"sourceMetadata={json.dumps(source, default=str)} "
+            f"contextualMetadata={json.dumps(contextual, default=str)}")
+    log.info("linear: session %s %s activity metadata: %s", sid, action,
+             meta[:PAYLOAD_LOG_CAP])
+
+
 async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision]:
     action = event.get("action")
     session = _d(event.get("agentSession"))
     activity = _d(event.get("agentActivity"))
     sid = session.get("id") or activity.get("agentSessionId")
+    _log_activity_metadata(sid, action, activity)
     if action not in ("created", "prompted"):
         # RET-308 §5.1 (R14): a dismissal only when ``dismissedAt`` is set. Keys only, never
         # content: this shows what Linear really sends.
@@ -233,6 +251,10 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
                     "%s, agentActivity keys %s); ignored",
                     action, sorted(session), sorted(activity))
         return [Ignore("agent session event without session")]
+    if "guidance" in event:
+        # RET-311 §3.2: before anything is decided (a refused actor's event updates it too:
+        # guidance is workspace configuration, not user input). No key: keep what is stored.
+        store.set_guidance(sid, normalise_guidance(event["guidance"]))
     is_mention = _d(session.get("sourceMetadata")).get("type") == "comment"
     if not issue_id:
         # Ruling R4: a session the store holds with an issue is a ticket session, not a
@@ -272,7 +294,8 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
 
     header = turn_header(ticket.identifier or issue_id, root_comment_id, author)
 
-    def turn(chat_id: str, thread_id: str | None, body: str, first: bool) -> StartTurn:
+    def turn(chat_id: str, thread_id: str | None, body: str, first: bool,
+             scan: str) -> StartTurn:
         return StartTurn(
             agent_session_id=sid,
             activity_id=activity.get("id") or "",
@@ -284,10 +307,15 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
             text=f"{header}\n\n{body}",
             first_turn=first,
             ack=ACK_TEXT,
+            uploads=tuple(find_uploads(scan)),  # RET-311 §1.1
         )
 
     if action == "created":
-        prompt_context = event.get("promptContext") or ""
+        # RET-311 §3.2: guidance reaches the turn through the pre_llm_call hook only.
+        prompt_context = strip_elements(event.get("promptContext") or "", "guidance")
+        # RET-311 §1.1: a delegation's or mention session's files are those of the request
+        # and thread, never the issue's or the guidance's.
+        request = strip_elements(prompt_context, "issue")
         if not is_mention:  # §6.2.1 delegation; adapter appends the snapshot
             parent = await _task_parent(ctx, issue_id, issue.get("title"))
             if parent:  # RET-107: no turn, no delegated mode
@@ -295,7 +323,7 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
             gen = _delegation_generation(ticket, ticket.state_type)
             out: list[Decision] = [
                 SetMode(issue_id, "delegated", gen),
-                turn(ticket_chat_id(issue_id, gen), None, prompt_context, True),
+                turn(ticket_chat_id(issue_id, gen), None, prompt_context, True, request),
             ]
             ident = issue.get("identifier") or ticket.identifier
             title = session_title(ident, issue.get("title")) if ident else None
@@ -304,10 +332,10 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
             return out
         if ticket.mode == "delegated":  # §6.2.3 mention joins the ticket session
             body = _thread_portion(prompt_context)
-            return [turn(ticket_chat_id(issue_id, ticket.generation), None, body, False)]
+            return [turn(ticket_chat_id(issue_id, ticket.generation), None, body, False, body)]
         return [
             SetMode(issue_id, "mention", ticket.generation),
-            turn(issue_id, sid, prompt_context, True),
+            turn(issue_id, sid, prompt_context, True, request),
         ]
 
     # prompted, §6.2.4 in order
@@ -325,7 +353,7 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
         if parent:  # RET-107: a reply in a declined task sub-ticket session
             return [Reply(sid, issue_id, task_ticket_text(parent))]
     chat_id, thread_id = _session_key(row, ticket)
-    return [turn(chat_id, thread_id, body, False)]
+    return [turn(chat_id, thread_id, body, False, body)]
 
 
 def _actor_and_author(action: Any, session: dict, activity: dict) -> tuple[Any, str]:
@@ -364,7 +392,10 @@ async def _chat_event(event: dict, ctx: RouterContext, sid: str, session: dict,
     if action == "created":
         body = (event.get("promptContext") or body
                 or _d(session.get("comment")).get("body") or "")
+        body = strip_elements(body, "guidance")  # RET-311 §3.2 (and so §1.1's scan)
+        scan = body
     else:
+        scan = body
         if activity.get("signal") == "stop":
             return [Interrupt(sid)]
         control = ctx.store.control_for_session(sid)
@@ -383,6 +414,7 @@ async def _chat_event(event: dict, ctx: RouterContext, sid: str, session: dict,
         text=f"{chat_header(sid, author)}\n\n{body}",
         first_turn=action == "created",
         ack=ACK_TEXT,
+        uploads=tuple(find_uploads(scan)),
     )]
 
 
