@@ -83,7 +83,7 @@ def test_schema_and_registration():
     assert TOOL in agent_tools.__all__ and TOOL in tool_approval.GATED_TOOLS
     assert tool_approval.FIELD_TYPES[TOOL] == {k: "string" for k in props}
     assert tools_document.DOCUMENT_CONTENT_MAX == 50_000
-    assert list(TOOL_SCHEMAS)[-1] == TOOL
+    assert list(TOOL_SCHEMAS)[-2:] == [TOOL, "linear_download"]
 
 
 @pytest.mark.parametrize("raw, want", [

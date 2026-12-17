@@ -1920,6 +1920,7 @@ TOOL_SCHEMAS: dict[str, dict] = {
     "linear_lookup": {},
     "linear_project": {},
     "linear_document": {},
+    "linear_download": {},
 }
 
 TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
@@ -1938,11 +1939,13 @@ TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
     "linear_lookup": None,  # type: ignore[dict-item]  # registered by tools_lookup
     "linear_project": None,  # type: ignore[dict-item]  # registered by tools_project
     "linear_document": None,  # type: ignore[dict-item]  # registered by tools_document
+    "linear_download": None,  # type: ignore[dict-item]  # registered by tools_download
 }
 
 
 __all__ = ["TOOL_HANDLERS", "TOOL_SCHEMAS", "ToolContext", "check_write_scope",
-           "linear_attach", "linear_comment", "linear_document", "linear_issue_create",
+           "linear_attach", "linear_comment", "linear_document", "linear_download",
+           "linear_issue_create",
            "linear_issue_get",
            "linear_issue_update", "linear_lookup", "linear_project", "linear_query",
            "linear_relation",
@@ -1961,3 +1964,4 @@ from . import tools_relation  # noqa: E402,F401
 from . import tools_lookup  # noqa: E402,F401
 from . import tools_project  # noqa: E402,F401
 from . import tools_document  # noqa: E402,F401
+from . import tools_download  # noqa: E402,F401

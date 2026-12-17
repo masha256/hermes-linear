@@ -19,7 +19,7 @@ plan, SDD or task sub-tickets); skip Setup and Per-stage differences; work per Q
 The `linear_*` tools are deferred behind tool search: load a schema with `tool_describe` (exact
 names), then always call via `tool_call`, one entry per call (a batch of plugin tools is
 rejected): `tool_call(calls=[{"name": "linear_issue_get", "arguments": {"id": "RET-12"}}])`. A
-direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The fifteen tools:
+direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The sixteen tools:
 
 - `linear_issue_get` (`id`, `comments?`: newest N threads): fields, relations, attachments, children.
 - `linear_search` (`text?`, `team?`, `project?`, `state?`, `assignee?`, `label?`, `parent?`, …):
@@ -35,12 +35,12 @@ direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The fi
 - `linear_task_state` (`id`, `state`, `summary?`, `question?`, `blocked_by?`): states in SDD below.
 - `linear_query` (`query`, `variables?`): read-only GraphQL; a result over 50,000 chars is refused.
 - `linear_attach` (`id` + `path` or `url`, `title?`; or `path` + `embed: true` → `markdown`).
+- `linear_download` (`url`: an `uploads.linear.app` link): download it as the app → local `path`.
 - `linear_session_link` (`url`, `label?`): show a link (the PR) on this turn's agent session.
 - `linear_relation` (`id`, `type`: `blocks|blocked_by|related|duplicate_of`, `other`).
 - `linear_lookup` (`kind`, `team?`, `project?`, `query?`): the names (and ids) write tools accept.
 - `linear_project` (`action`: `get|post_update|milestone|link`, `project?`, …): projects.
-- `linear_document` (`action`: `get|create|update`, `id?`, `title?`, `content?`; create in one of
-  `issue?|project?|team?|cycle?|release?`, or as a page under `parent?`): documents.
+- `linear_document` (`action`, `id? title? content?`, `issue|project|team|cycle|release|parent?`).
 
 They act as the Linear app, never raise and fail as `{"ok": false, "error": …}`. Re-runs are safe (a
 URL re-link is `ALREADY_LINKED`, a relation `ALREADY_RELATED`, any other one between the pair

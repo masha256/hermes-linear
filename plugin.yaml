@@ -30,6 +30,7 @@ provides_tools:
   - linear_lookup
   - linear_project
   - linear_document
+  - linear_download
 provides_hooks:
   - pre_tool_call
   - post_tool_call

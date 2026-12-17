@@ -99,7 +99,7 @@ def test_schema_and_registration():
     assert tools_project.PROJECT_UPDATE_BODY_MAX == 4_000
     assert tools_project.PROJECT_UPDATES_DEFAULT == 3
     assert tools_project.PROJECT_UPDATES_MAX == 20
-    assert list(TOOL_SCHEMAS)[-2:] == [TOOL, "linear_document"]
+    assert list(TOOL_SCHEMAS)[-3:] == [TOOL, "linear_document", "linear_download"]
 
 
 # -- get
