@@ -1074,3 +1074,101 @@ async def test_activity_metadata_log_is_capped(ctx, caplog):
     (rec,) = [r for r in caplog.records if "activity metadata" in r.getMessage()]
     assert "contextualMetadata=" in rec.getMessage()
     assert len(rec.getMessage()) < PAYLOAD_LOG_CAP + 200
+
+
+# ------------------------------------- RET-311 §3.2: guidance stored per session (RET-352)
+
+G_TEAM = {"body": "Team rule", "origin": {"type": "Team", "team": {
+    "id": "t-1", "key": "RET", "name": "Retail", "displayName": "Retail team",
+    "parentId": None}}}
+G_ORG = {"body": "Org rule", "origin": {"type": "Organization"}}
+N_TEAM = {"body": "Team rule", "origin": "team", "team": "Retail team", "team_id": "t-1",
+          "parent_id": None}
+N_ORG = {"body": "Org rule", "origin": "workspace", "team": None, "team_id": None,
+         "parent_id": None}
+G_CTX = ('<issue identifier="RET-62">\n<title>t</title>\n</issue>\n\n'
+         "<guidance>\n<rule>SECRET-GUIDANCE-RULE</rule>\n</guidance>\n\n"
+         "<user-request>\nplease do it\n</user-request>")
+
+
+def _with_guidance(ev: dict, rules) -> dict:
+    ev["guidance"] = rules
+    return ev
+
+
+async def test_guidance_stored_on_created_and_prompted(ctx, store):
+    await route(_with_guidance(copy.deepcopy(DELEGATION), [G_TEAM, G_ORG]), ctx)
+    assert store.guidance(D_SID) == [N_TEAM, N_ORG]
+    await route(_with_guidance(copy.deepcopy(MENTION), [G_ORG]), ctx)
+    assert store.guidance(M_SID) == [N_ORG]
+    await route(_with_guidance(copy.deepcopy(PROMPTED), [G_TEAM]), ctx)
+    assert store.guidance(M_SID) == [N_TEAM]
+    await route(_with_guidance(_chat_created(), [G_ORG]), ctx)
+    assert store.guidance(C_SID) == [N_ORG]
+    await route(_with_guidance(_chat_prompted(), [G_TEAM, G_ORG]), ctx)
+    assert store.guidance(C_SID) == [N_TEAM, N_ORG]
+
+
+async def test_guidance_absent_key_keeps_stored(ctx, store):
+    await route(_with_guidance(copy.deepcopy(MENTION), [G_ORG]), ctx)
+    ev = copy.deepcopy(PROMPTED)
+    ev.pop("guidance", None)
+    await route(ev, ctx)
+    assert store.guidance(M_SID) == [N_ORG]
+    ev = _chat_created()
+    ev.pop("guidance", None)
+    await route(ev, ctx)
+    assert store.guidance(C_SID) is None  # never stored
+
+
+async def test_guidance_null_clears(ctx, store):
+    await route(_with_guidance(copy.deepcopy(MENTION), [G_ORG]), ctx)
+    await route(_with_guidance(copy.deepcopy(PROMPTED), None), ctx)
+    assert store.guidance(M_SID) == []
+    await route(_with_guidance(copy.deepcopy(DELEGATION), []), ctx)
+    assert store.guidance(D_SID) == []
+
+
+async def test_guidance_stored_even_when_actor_refused(store):
+    ctx = RouterContext(store=store, app_user_id=APP, allowed=_no)
+    out = await route(_with_guidance(copy.deepcopy(MENTION), [G_TEAM]), ctx)
+    assert out == [Refuse(M_SID, REFUSAL_TEXT)]
+    assert store.guidance(M_SID) == [N_TEAM]
+    out = await route(_with_guidance(_chat_created(), [G_ORG]), ctx)
+    assert out == [Refuse(C_SID, REFUSAL_TEXT)]
+    assert store.guidance(C_SID) == [N_ORG]
+
+
+async def test_prompt_context_guidance_stripped(ctx, store):
+    ev = copy.deepcopy(DELEGATION)
+    ev["promptContext"] = G_CTX
+    (turn,) = _turns(await route(ev, ctx))
+    assert "<guidance" not in turn.text and "SECRET-GUIDANCE-RULE" not in turn.text
+    assert "<user-request>\nplease do it\n</user-request>" in turn.text
+    assert '<issue identifier="RET-62">' in turn.text  # the delegation keeps its issue
+
+
+async def test_prompt_context_guidance_stripped_mention_session(ctx):
+    ev = copy.deepcopy(MENTION)
+    ev["promptContext"] = G_CTX
+    (turn,) = _turns(await route(ev, ctx))
+    assert turn.thread_id == M_SID  # a mention session, not a join
+    assert "<guidance" not in turn.text and "SECRET-GUIDANCE-RULE" not in turn.text
+    assert "<user-request>\nplease do it\n</user-request>" in turn.text
+
+
+async def test_prompt_context_guidance_stripped_mention_join(ctx, store):
+    store.set_mode(M_ISSUE, "delegated", 2)
+    ev = copy.deepcopy(MENTION)
+    ev["promptContext"] = "<guidance>SECRET-GUIDANCE-RULE</guidance>\nplain request"
+    (turn,) = _turns(await route(ev, ctx))
+    assert turn.chat_id == f"{M_ISSUE}:2"
+    assert "SECRET-GUIDANCE-RULE" not in turn.text and "plain request" in turn.text
+
+
+async def test_prompt_context_guidance_stripped_chat_created(ctx):
+    ev = _chat_created()
+    ev["promptContext"] = f"<guidance>SECRET-GUIDANCE-RULE</guidance>\n{C_PROMPT}"
+    (turn,) = await route(ev, ctx)
+    assert "<guidance" not in turn.text and "SECRET-GUIDANCE-RULE" not in turn.text
+    assert C_PROMPT in turn.text

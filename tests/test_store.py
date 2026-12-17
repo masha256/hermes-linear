@@ -836,3 +836,29 @@ def test_chat_context_round_trip(store):
     store.mark_chat_context("s1", ["issue:a"])  # already shown: no-op
     assert store.chat_context_shown("s1") == {"issue:a", "raw:x"}
     assert store.chat_context_shown("s2") == set()
+
+
+def test_store_guidance_roundtrip(tmp_path):
+    path = str(tmp_path / "linear.db")
+    rule = {"body": "b", "origin": "team", "team": "Retail", "team_id": "t-1",
+            "parent_id": None}
+    other = {"body": "o", "origin": "workspace", "team": None, "team_id": None,
+             "parent_id": None}
+    s = Store.open(path)
+    try:
+        assert s.guidance("s1") is None  # never stored
+        s.set_guidance("s1", [rule])
+        assert s.guidance("s1") == [rule]
+        s.set_guidance("s1", [other, rule])  # overwrite
+        assert s.guidance("s1") == [other, rule]
+        s.set_guidance("s2", [])
+        assert s.guidance("s2") == []
+        assert s.guidance("s3") is None
+    finally:
+        s.close()
+    s = Store.open(path)  # survives a reopen of the same DB file
+    try:
+        assert s.guidance("s1") == [other, rule]
+        assert s.guidance("s2") == []
+    finally:
+        s.close()

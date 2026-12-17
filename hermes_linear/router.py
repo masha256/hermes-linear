@@ -33,6 +33,7 @@ from typing import Any
 
 from .access import REFUSAL_TEXT
 from .constants import DELEGATION_WAIT_S, DESCRIPTION_SNIPPET, PAYLOAD_LOG_CAP
+from .guidance import normalise as normalise_guidance
 from .models import (
     AddContext,
     AwaitDelegation,
@@ -250,6 +251,10 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
                     "%s, agentActivity keys %s); ignored",
                     action, sorted(session), sorted(activity))
         return [Ignore("agent session event without session")]
+    if "guidance" in event:
+        # RET-311 §3.2: before anything is decided (a refused actor's event updates it too:
+        # guidance is workspace configuration, not user input). No key: keep what is stored.
+        store.set_guidance(sid, normalise_guidance(event["guidance"]))
     is_mention = _d(session.get("sourceMetadata")).get("type") == "comment"
     if not issue_id:
         # Ruling R4: a session the store holds with an issue is a ticket session, not a
@@ -306,10 +311,11 @@ async def _agent_session_event(event: dict, ctx: RouterContext) -> list[Decision
         )
 
     if action == "created":
-        prompt_context = event.get("promptContext") or ""
+        # RET-311 §3.2: guidance reaches the turn through the pre_llm_call hook only.
+        prompt_context = strip_elements(event.get("promptContext") or "", "guidance")
         # RET-311 §1.1: a delegation's or mention session's files are those of the request
         # and thread, never the issue's or the guidance's.
-        request = strip_elements(prompt_context, "issue", "guidance")
+        request = strip_elements(prompt_context, "issue")
         if not is_mention:  # §6.2.1 delegation; adapter appends the snapshot
             parent = await _task_parent(ctx, issue_id, issue.get("title"))
             if parent:  # RET-107: no turn, no delegated mode
@@ -386,7 +392,8 @@ async def _chat_event(event: dict, ctx: RouterContext, sid: str, session: dict,
     if action == "created":
         body = (event.get("promptContext") or body
                 or _d(session.get("comment")).get("body") or "")
-        scan = strip_elements(body, "guidance")  # RET-311 §1.1
+        body = strip_elements(body, "guidance")  # RET-311 §3.2 (and so §1.1's scan)
+        scan = body
     else:
         scan = body
         if activity.get("signal") == "stop":
