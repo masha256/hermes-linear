@@ -110,6 +110,12 @@ def test_strip_elements():
     assert "<user-request>please</user-request>" in out
 
 
+def test_strip_elements_leaves_hyphenated_tags():
+    text = "<issue-ref x>keep</issue-ref> user text <issue>d</issue> tail"
+    assert uploads.strip_elements(text, "issue") == \
+        "<issue-ref x>keep</issue-ref> user text  tail"
+
+
 # -- fetch -----------------------------------------------------------------
 
 PDF = b"%PDF-1.7 test body"

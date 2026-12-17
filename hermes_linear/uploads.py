@@ -184,9 +184,10 @@ def find(text: str) -> list[Upload]:
 
 
 def strip_elements(text: str, *names: str) -> str:
-    """``text`` without any ``<name …>…</name>`` element of the given ``names``."""
+    """``text`` without any ``<name …>…</name>`` element of the given ``names``. The name must
+    end the tag name (``<issue-ref>`` is not an ``issue`` element)."""
     for name in names:
-        text = re.sub(rf"<{re.escape(name)}\b[^>]*>.*?</{re.escape(name)}>", "", text,
+        text = re.sub(rf"<{re.escape(name)}(?=[\s>/])[^>]*>.*?</{re.escape(name)}>", "", text,
                       flags=re.DOTALL)
     return text
 
