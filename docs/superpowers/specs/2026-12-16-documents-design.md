@@ -279,6 +279,16 @@ In the test project, on a fresh delegated checklist ticket:
 Cleanup afterwards: trash RET-340, the two probe documents, the team document, the nested page,
 the probe reply comment and every live-test artifact.
 
+**Result (2026-12-17, live build `21f42cc`, ticket RET-348): passed.**
+
+- **Agent's own documents:** the nested page was created without approval. The team document asked Allow once and was created. `get` reported container, parent and pages.
+- **Digest:** one line each for the comment, reply, mention, edits (collapsed per document) and rename reached RET-348's digest. That includes activity on the team document, which routes to RET-348 as the ticket that created it. Every row was the human actor's; none came from Neo's own writes. The first `Document` payload carries a top-level `actor`.
+- **Mention replies:** each mention got exactly one ack. A mention on a document no ticket owns got the "I work from tickets" reply and nothing reached RET-348. No agent session opened.
+- **Thread replies:** `linear_comment` replied in a document thread and resolved it.
+- **Cleanup:** all probe and test documents are trashed, as is RET-340.
+- **Observed:** a new inline comment is also delivered as a `Document` update (Linear adds the comment mark to the content). The digest therefore shows an extra `Edited` line next to a comment. This is harmless, and any further edits collapse into that line.
+- **Not exercised live:** trash detection (cleanup ran as the app, which is echo-filtered) and cycle/release documents. Both are covered by unit tests.
+
 ## 8. Logging
 
 - The first `Comment` without an issue and the first `Document` event per process are logged at
