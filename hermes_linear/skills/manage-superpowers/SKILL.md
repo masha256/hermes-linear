@@ -19,11 +19,10 @@ plan, SDD or task sub-tickets); skip Setup and Per-stage differences; work per Q
 The `linear_*` tools are deferred behind tool search: load a schema with `tool_describe` (exact
 names), then always call via `tool_call`, one entry per call (a batch of plugin tools is
 rejected): `tool_call(calls=[{"name": "linear_issue_get", "arguments": {"id": "RET-12"}}])`. A
-direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The sixteen tools:
+direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The seventeen tools:
 
 - `linear_issue_get` (`id`, `comments?`: newest N threads): fields, relations, attachments, children.
-- `linear_search` (`text?`, `team?`, `project?`, `state?`, `assignee?`, `label?`, `parent?`, …):
-  find issues (rows + `next_cursor`); complex filters go through `linear_query`.
+- `linear_search` (`text?`, `team?`, `state?`, …): find issues; complex filters: `linear_query`.
 - `linear_issue_create` (`title`, `description?`, `parent?`, `labels?`, `state?`, `team?`,
   `project?`, `assignee?`, `delegate?`, `priority?`, `estimate?`, `due_date?`, `cycle?`,
   `milestone?`): parent's, else session's (outside: `default_*` settings) team/project; others ask.
@@ -40,6 +39,7 @@ direct call fails as an unknown tool; `linear_x(...)` below is shorthand. The si
 - `linear_relation` (`id`, `type`: `blocks|blocked_by|related|duplicate_of`, `other`).
 - `linear_lookup` (`kind`, `team?`, `project?`, `query?`): the names (and ids) write tools accept.
 - `linear_project` (`action`: `get|post_update|milestone|link`, `project?`, …): projects.
+- `linear_initiative` (`action`: `get|list|post_update`, `initiative?`, …): initiatives.
 - `linear_document` (`action`, `id? title? content?`, `issue|project|team|cycle|release|parent?`).
 
 They act as the Linear app, never raise and fail as `{"ok": false, "error": …}`. Re-runs are safe (a
@@ -49,8 +49,8 @@ URL re-link is `ALREADY_LINKED`, a relation `ALREADY_RELATED`, any other one bet
 descendants and tickets made from it (any turn), and to documents made from it, just run. Out of that
 scope `linear_comment`, `linear_issue_create`, `linear_issue_update`, `linear_attach`,
 `linear_relation` and `linear_document` answer `APPROVAL_REQUIRED`; an identical re-call asks a human
-in Linear. Every `linear_project` write asks, the session ticket's project included. Outside a Linear
-session (Slack, CLI, cron) these follow `outside_session_writes` and ask in that chat.
+in Linear. Every `linear_project` and `linear_initiative` write asks, the session's own included.
+Outside a Linear session (Slack, CLI, cron) these follow `outside_session_writes` and ask there.
 
 ## Questions and approvals
 

@@ -1,5 +1,6 @@
 """The name directory (RET-121 spec §2.2): teams, states, labels, users, cycles, projects,
-milestones and releases, cached per ``LinearClient`` for ``DIRECTORY_TTL_S``.
+milestones, releases and initiatives (RET-311 §4.2), cached per ``LinearClient`` for
+``DIRECTORY_TTL_S``.
 
 ``resolve`` turns an agent-supplied reference into one row with the caller's ``match``. A
 miss refetches the entry once (unless this call already fetched it) and matches again; a
@@ -28,19 +29,22 @@ _FETCH: dict[str, Callable[[Any, str], Awaitable[list[dict]]]] = {
     "projects": lambda c, scope: c.projects(),
     "milestones": lambda c, scope: c.milestones(scope),
     "releases": lambda c, scope: c.releases(),
+    "initiatives": lambda c, scope: c.initiatives(),
 }
 
 #: kind -> the refusal code of a miss.
 MISS_CODES = {"teams": "TEAM_NOT_FOUND", "states": "STATE_NOT_FOUND",
               "labels": "LABEL_MISSING", "users": "USER_NOT_FOUND",
               "cycles": "CYCLE_NOT_FOUND", "projects": "PROJECT_NOT_FOUND",
-              "milestones": "MILESTONE_NOT_FOUND", "releases": "RELEASE_NOT_FOUND"}
+              "milestones": "MILESTONE_NOT_FOUND", "releases": "RELEASE_NOT_FOUND",
+              "initiatives": "INITIATIVE_NOT_FOUND"}
 
 #: kind -> the row keys a candidate carries.
 _CANDIDATE_KEYS = {"teams": ("id", "key", "name"), "states": ("id", "name", "type"),
                    "labels": ("id", "name"), "users": ("id", "name", "displayName", "app"),
                    "cycles": ("id", "number", "name"), "projects": ("id", "name"),
-                   "milestones": ("id", "name"), "releases": ("id", "name")}
+                   "milestones": ("id", "name"), "releases": ("id", "name"),
+                   "initiatives": ("id", "name")}
 
 #: Row keys a reference is substring-matched on to order candidates.
 _TEXT_KEYS = ("name", "key", "displayName", "email")

@@ -78,9 +78,9 @@ class Gate:
                              "title": issue.get("title")})
 
     def record_target(self, id: str, kind: str, name: str) -> None:  # noqa: A002
-        """A team, project or document target (``kind`` ``team`` / ``project`` /
-        ``document``; RET-121 spec §2.4, RET-122 spec §2.1), shown on the card as
-        ``- <kind> "<name>"``."""
+        """A team, project, document or initiative target (``kind`` ``team`` / ``project``
+        / ``document`` / ``initiative``; RET-121 spec §2.4, RET-122 spec §2.1, RET-311
+        spec §4.2), shown on the card as ``- <kind> "<name>"``."""
         if any(t["id"] == id for t in self.targets):
             return
         self.targets.append({"id": id, "kind": kind, "identifier": name, "title": ""})
@@ -664,9 +664,9 @@ def _target_ok(ctx: ToolContext, id: str) -> bool:  # noqa: A002
 
 
 def _scope_target(ctx: ToolContext, row: dict, kind: str) -> None:
-    """``row`` (a resolved team or project) is outside the session's scope: approved on
-    this pass, recorded on a first pass (the body's ``_check_gate`` then asks), else
-    ``OUT_OF_SCOPE`` (RET-121 spec §2.4)."""
+    """``row`` (a resolved team, project or initiative) is outside the session's scope:
+    approved on this pass, recorded on a first pass (the body's ``_check_gate`` then asks),
+    else ``OUT_OF_SCOPE`` (RET-121 spec §2.4)."""
     if _target_ok(ctx, row["id"]):
         return
     if ctx.gate is None or ctx.gate.approved:
@@ -1921,6 +1921,7 @@ TOOL_SCHEMAS: dict[str, dict] = {
     "linear_project": {},
     "linear_document": {},
     "linear_download": {},
+    "linear_initiative": {},
 }
 
 TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
@@ -1940,12 +1941,13 @@ TOOL_HANDLERS: dict[str, Callable[..., dict]] = {
     "linear_project": None,  # type: ignore[dict-item]  # registered by tools_project
     "linear_document": None,  # type: ignore[dict-item]  # registered by tools_document
     "linear_download": None,  # type: ignore[dict-item]  # registered by tools_download
+    "linear_initiative": None,  # type: ignore[dict-item]  # registered by tools_initiative
 }
 
 
 __all__ = ["TOOL_HANDLERS", "TOOL_SCHEMAS", "ToolContext", "check_write_scope",
            "linear_attach", "linear_comment", "linear_document", "linear_download",
-           "linear_issue_create",
+           "linear_initiative", "linear_issue_create",
            "linear_issue_get",
            "linear_issue_update", "linear_lookup", "linear_project", "linear_query",
            "linear_relation",
@@ -1965,3 +1967,4 @@ from . import tools_lookup  # noqa: E402,F401
 from . import tools_project  # noqa: E402,F401
 from . import tools_document  # noqa: E402,F401
 from . import tools_download  # noqa: E402,F401
+from . import tools_initiative  # noqa: E402,F401

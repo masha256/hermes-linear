@@ -83,7 +83,7 @@ def test_schema_and_registration():
     assert TOOL in agent_tools.__all__ and TOOL in tool_approval.GATED_TOOLS
     assert tool_approval.FIELD_TYPES[TOOL] == {k: "string" for k in props}
     assert tools_document.DOCUMENT_CONTENT_MAX == 50_000
-    assert list(TOOL_SCHEMAS)[-2:] == [TOOL, "linear_download"]
+    assert list(TOOL_SCHEMAS)[-3:] == [TOOL, "linear_download", "linear_initiative"]
 
 
 @pytest.mark.parametrize("raw, want", [
@@ -745,3 +745,14 @@ def test_get_initiative_container_without_scope(pin_ctx, ws, monkeypatch):
     assert out["ok"] is True
     assert out["document"]["container"] == {"kind": "initiative", "name": None}
     assert out["document"]["issue"] is None
+
+
+def test_document_initiative_container_named(pin_ctx, ws, adapter):
+    """RET-354 (spec §4.3): with the initiative scopes the container names the initiative."""
+    ws.add_initiative("init-1", "Q1 bets")
+    did = ws.add_document("Bets", "b", initiative="init-1")
+    out = linear_document({"action": "get", "id": did})
+    assert out["ok"] is True, out
+    assert out["document"]["container"] == {"kind": "initiative", "name": "Q1 bets"}
+    assert out["document"]["issue"] is None and out["document"]["project"] is None
+    assert ws.writes() == [] and _requests(adapter) == 0

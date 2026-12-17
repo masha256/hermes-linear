@@ -78,6 +78,14 @@ Usage::
   ``comment_document`` / ``comment_create_on_document`` (top-level parent of the same
   content, else ``INPUT_ERROR`` "incorrect parent").
 
+- initiatives (RET-354): ``initiatives_rows`` (id -> ``{id, name, status, health, owner,
+  target_date, url, description, parent, projects}``; ``add_initiative`` seeds one, linked
+  to project ids; not ``initiatives``, which is the client method) and
+  ``initiative_updates`` (id -> list, oldest first) behind
+  ``initiatives`` (ordered by name), ``initiative_detail``, ``project_initiatives`` and
+  ``initiative_update_create`` (sets the initiative's health when given).
+  ``add_document(initiative=)`` seeds an initiative document; its ``container`` names it.
+
 Later tasks extend it; keep each addition small and listed here.
 """
 
@@ -181,6 +189,8 @@ class FakeWorkspace:
                             for n, lk in enumerate(PROJECT["externalLinks"])]}
         self.milestone_meta: dict[str, dict] = {}  # id -> {project, description, targetDate}
         self.project_updates: dict[str, list[dict]] = {}  # project id -> oldest first
+        self.initiatives_rows: dict[str, dict] = {}  # id -> see the module docstring
+        self.initiative_updates: dict[str, list[dict]] = {}  # initiative id -> oldest first
         self.calls: list[tuple[str, Any]] = []
         self._ids = itertools.count(1)
         self._numbers = itertools.count(100)
@@ -247,7 +257,8 @@ class FakeWorkspace:
             "attachment_create", "attachment_link_url", "attachment_link_github_pr",
             "relation_create", "comment_resolve", "document_create", "document_update",
             "project_update_create", "milestone_create", "milestone_update",
-            "project_link_create", "comment_create_on_document"}]
+            "project_link_create", "comment_create_on_document",
+            "initiative_update_create"}]
 
     def default_state(self, team: str) -> str:
         """The team's first ``backlog``/``unstarted`` state (see the module docstring)."""
@@ -486,10 +497,11 @@ class FakeWorkspace:
     def add_document(self, title: str, content: str = "", *, issue: str | None = None,
                      project: str | None = None, team: str | None = None,
                      cycle: str | None = None, release: str | None = None,
-                     parent: str | None = None, creator: str = VIEWER) -> str:
-        """Seed a document on an issue (UUID or identifier), a project, a team, a cycle or
-        a release, or a page under ``parent`` (which takes the parent's container, as
-        Linear does); returns its id."""
+                     parent: str | None = None, creator: str = VIEWER,
+                     initiative: str | None = None) -> str:
+        """Seed a document on an issue (UUID or identifier), a project, a team, a cycle,
+        a release or an initiative, or a page under ``parent`` (which takes the parent's
+        container, as Linear does); returns its id."""
         n = next(self._ids)
         # UUID-shaped like Linear's (``linear_document`` refuses an id that is neither a
         # UUID nor a slug id); the slug id is 12 hex digits, as live ones are.
@@ -498,7 +510,8 @@ class FakeWorkspace:
                "project": self._proj(project)["id"] if project else None,
                "team": self._team(team)["id"] if team else None,
                "cycle": self._cycle(cycle)["id"] if cycle else None,
-               "release": self._release(release)["id"] if release else None}
+               "release": self._release(release)["id"] if release else None,
+               "initiative": self._initiative(initiative)["id"] if initiative else None}
         parent_id = None
         if parent:
             top = self._doc(parent)
@@ -549,6 +562,9 @@ class FakeWorkspace:
                     "name": self._release(d["release"])["name"]}
         if d["team"]:
             return {"kind": "team", "id": d["team"], "name": self._team(d["team"])["key"]}
+        if d.get("initiative"):
+            return {"kind": "initiative", "id": d["initiative"],
+                    "name": self._initiative(d["initiative"])["name"]}
         return None
 
     @staticmethod
@@ -768,3 +784,68 @@ class FakeWorkspace:
         self.project_links.setdefault(pid, []).append(
             {"id": lid, "label": url if label is None else label, "url": url})
         return {"id": lid}
+
+    # -- initiatives (RET-354) ------------------------------------------
+    def add_initiative(self, initiative_id: str, name: str, *, projects: tuple[str, ...] = (),
+                       status: str = "Active") -> dict:
+        """Seed an initiative linked to ``projects`` (ids); returns its stored row."""
+        row = {"id": initiative_id, "name": name, "status": status, "health": None,
+               "owner": None, "target_date": None, "description": "", "parent": None,
+               "url": f"https://linear.app/x/initiative/{initiative_id}",
+               "projects": list(projects)}
+        self.initiatives_rows[initiative_id] = row
+        return row
+
+    def _initiative(self, initiative_id: str) -> dict:
+        found = self.initiatives_rows.get(initiative_id)
+        if found is None:
+            raise _not_found("Initiative")
+        return found
+
+    async def initiatives(self) -> list[dict]:
+        self.calls.append(("initiatives", None))
+        rows = sorted(self.initiatives_rows.values(), key=lambda r: r["name"].casefold())
+        return [{k: r[k] for k in ("id", "name", "status", "health", "owner", "target_date")}
+                for r in rows]
+
+    async def initiative_detail(self, initiative_id: str, updates: int) -> dict:
+        self.calls.append(("initiative_detail", (initiative_id, updates)))
+        n = self._initiative(initiative_id)
+        ups = list(reversed(self.initiative_updates.get(n["id"], [])))[:updates]
+        projects = [p for p in self.projects_rows if p["id"] in n["projects"]]
+        return {
+            "id": n["id"], "name": n["name"], "url": n["url"], "status": n["status"],
+            "health": n["health"], "owner": n["owner"], "target_date": n["target_date"],
+            "description": n["description"], "parent": copy.deepcopy(n["parent"]),
+            "sub_initiatives": [{"id": s["id"], "name": s["name"], "status": s["status"]}
+                                for s in self.initiatives_rows.values()
+                                if (s["parent"] or {}).get("id") == n["id"]],
+            "projects": [{"id": p["id"], "name": p["name"], "status": p.get("state")}
+                         for p in projects],
+            "documents": [self._doc_row(d) for d in self.documents.values()
+                          if d.get("initiative") == n["id"]],
+            "updates": [{k: u[k] for k in ("id", "body", "health", "author", "created_at",
+                                           "url")} for u in ups],
+        }
+
+    async def project_initiatives(self, project_id: str) -> list[dict]:
+        self.calls.append(("project_initiatives", project_id))
+        pid = self._proj(project_id)["id"]
+        return [{"id": n["id"], "name": n["name"]} for n in self.initiatives_rows.values()
+                if pid in n["projects"]]
+
+    async def initiative_update_create(self, initiative_id: str, body: str,
+                                       health: str | None) -> dict:
+        self.calls.append(("initiative_update_create", (initiative_id, body, health)))
+        assert health in (None, "onTrack", "atRisk", "offTrack"), health
+        n = self._initiative(initiative_id)
+        uid = f"iu-{next(self._ids)}"
+        rows = self.initiative_updates.setdefault(n["id"], [])
+        if health is None:
+            health = n["health"]
+        url = f"{n['url']}/updates#{uid}"
+        rows.append({"id": uid, "created_at": f"2026-12-17T00:00:{len(rows):02d}.000Z",
+                     "author": self._user_name(VIEWER), "health": health, "body": body,
+                     "url": url})
+        n["health"] = health
+        return {"id": uid, "url": url}

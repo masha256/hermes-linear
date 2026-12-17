@@ -15,7 +15,7 @@ from typing import Any
 
 GATED_TOOLS = frozenset({"linear_comment", "linear_issue_update", "linear_issue_create",
                          "linear_attach", "linear_relation", "linear_project",
-                         "linear_document"})
+                         "linear_document", "linear_initiative"})
 
 REQUIRED_TEXT = (
     "Not run: {targets} is outside this session's write scope. Call {tool} "
@@ -68,6 +68,8 @@ FIELD_TYPES: dict[str, dict[str, str]] = {
                         "content": "string", "issue": "string", "project": "string",
                         "team": "string", "cycle": "string", "release": "string",
                         "parent": "string"},
+    "linear_initiative": {"action": "string", "initiative": "string", "updates": "integer",
+                          "status": "string", "body": "string", "health": "string"},
 }
 
 

@@ -40,7 +40,7 @@ WEBHOOK_CATEGORIES = (
     "OAuth app",
 )
 FUNNEL_HTTPS_PORT = 8443
-SCOPES = "read, write, app:mentionable, app:assignable"
+SCOPES = "read, write, app:mentionable, app:assignable, initiative:read, initiative:write"
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 

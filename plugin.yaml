@@ -31,6 +31,7 @@ provides_tools:
   - linear_project
   - linear_document
   - linear_download
+  - linear_initiative
 provides_hooks:
   - pre_tool_call
   - post_tool_call

@@ -69,7 +69,8 @@ SKILL_MD = REPO_ROOT / "hermes_linear" / "skills" / "manage-superpowers" / "SKIL
 TOOL_NAMES = ["linear_issue_get", "linear_issue_create", "linear_issue_update", "linear_comment",
               "linear_sync_spec", "linear_sync_plan", "linear_task_state", "linear_query",
               "linear_search", "linear_attach", "linear_session_link", "linear_relation",
-              "linear_lookup", "linear_project", "linear_document", "linear_download"]
+              "linear_lookup", "linear_project", "linear_document", "linear_download",
+              "linear_initiative"]
 
 
 class FakeCtx:
