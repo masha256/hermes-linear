@@ -303,6 +303,17 @@ On Neo (deploy the branch with `scripts/deploy-live`), in `hermes linear test pr
 
 Remove the test guidance and archive the test initiative afterwards.
 
+### 6.2 Live test result (2026-12-17, Neo on a4874d3, ticket RET-356)
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Files on session messages | **Pass for images.** A follow-up prompt with `<linear-image>` (no `title`) logged `1 files attached, 0 not downloaded`, and the agent described the image through vision. A PDF wasn't sent as a session message (Mike's first try was a plain comment). The `<linear-embed node-type="file">` path ran against the real markup captured from Mike's reply on RET-311: `uploads.find` → `uploads.fetch` with the live app token returned `application/pdf`, 3,425,496 bytes, named from the tag. The hand-off is shared with the image path. |
+| 2 | `.txt` inlined | Not run (skipped). Core inlines text documents; the plugin only sets `media_types`. |
+| 3 | `linear_download` | **Pass.** An unsigned upload URL returned a path in Hermes's document cache, `application/pdf`, 3,425,496 bytes. On RET-356 the agent also used it on its own for the Markdown upload links in a plain comment. |
+| 4 | Guidance on every turn | **Pass.** The `created` webhook carried `guidance`, stored as one workspace rule and one team rule (team name `Retrograde Capital`). Both the `created` reply and the `prompted` reply start with MANGO (team) and end with KIWI (workspace). **`prompted` webhooks carry no `guidance` key:** `session_guidance.updated_at` stayed at the `created` time, and a control answer on RET-311 stored nothing. The per-session store plus the hook is what carries guidance past the first turn. |
+| 5 | Initiatives | **Pass.** `list` found the test initiative and `get` showed its project. `post_update` returned `APPROVAL_REQUIRED`, asked, and after approval posted update `a7a6af05`. The token issued after the restart has `initiative:read initiative:write`, with no app-settings change. |
+| 6 | Metadata shapes | No line logged: `sourceMetadata` was null and `contextualMetadata` absent on every activity in these sessions (prompts typed in the session panel). Shapes are still unknown beyond the earlier API scan (`{type: "comment", agentSessionMetadata: {sourceCommentId}}`). |
+
 ## 7. Out of scope
 
 Linear agent skills, agent personalization, MCP connectors, live preview/terminal/diff screens
