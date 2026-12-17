@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
 
@@ -10,7 +11,7 @@ import pytest
 
 from conftest import load_fixture
 from hermes_linear.access import REFUSAL_TEXT
-from hermes_linear.constants import DELEGATION_WAIT_S
+from hermes_linear.constants import DELEGATION_WAIT_S, PAYLOAD_LOG_CAP
 from hermes_linear.models import (
     AwaitDelegation,
     Ignore,
@@ -36,6 +37,7 @@ from hermes_linear.router import (
     turn_header,
 )
 from hermes_linear.store import Store
+from hermes_linear.uploads import Upload
 
 APP = "00000000-0000-4000-8000-000000000001"
 OTHER = "00000000-0000-4000-8000-000000000099"
@@ -957,3 +959,118 @@ async def test_no_session_id_warns(ctx, caplog):
     for value in (C_PROMPT, ev["agentSession"]["creatorId"], "Mike",
                   ev["agentActivity"]["content"]["body"], ev["agentActivity"]["id"]):
         assert value not in msg
+
+
+# ------------------------------------- RET-311 §1.1: uploads on session messages (RET-350)
+
+U_IMG = ('<linear-image>{"attrs": {"src": "https://uploads.linear.app/w/a/img.png?signature=s",'
+         ' "title": "shot.png"}}</linear-image>')
+U_EMBED = ('<linear-embed node-type="file">{"href": "https://uploads.linear.app/w/b/doc.pdf",'
+           ' "name": "doc.pdf", "size": 10, "mimetype": "application/pdf",'
+           ' "uploadState": "finished"}</linear-embed>')
+U_MD = "[notes.txt](https://uploads.linear.app/w/c/notes.txt)"
+UP_IMG = Upload(url="https://uploads.linear.app/w/a/img.png", name="shot.png")
+UP_EMBED = Upload(url="https://uploads.linear.app/w/b/doc.pdf", name="doc.pdf", size=10,
+                  mime="application/pdf")
+UP_MD = Upload(url="https://uploads.linear.app/w/c/notes.txt", name="notes.txt")
+
+
+def _ctx_with(issue_part: str, rest: str) -> str:
+    return (f'<issue identifier="RET-62">\n<title>t</title>\n<description>{issue_part}'
+            f"</description>\n</issue>\n\n{rest}")
+
+
+def test_start_turn_uploads_is_last_defaulted_field():
+    fields = dataclasses.fields(StartTurn)
+    assert fields[-1].name == "uploads"
+    turn = StartTurn("s", "a", "i", "c", None, "u", "n", "t", True, "ack")
+    assert turn.uploads == ()
+
+
+async def test_created_delegation_scans_request_not_issue(ctx):
+    ev = copy.deepcopy(DELEGATION)
+    ev["promptContext"] = _ctx_with(
+        U_IMG, f"<guidance>{U_MD}</guidance>\n\n<user-request>\nsee {U_EMBED}\n</user-request>")
+    (turn,) = _turns(await route(ev, ctx))
+    assert turn.uploads == (UP_EMBED,)
+
+
+async def test_created_mention_session_scans_request_not_issue(ctx):
+    ev = copy.deepcopy(MENTION)
+    ev["promptContext"] = _ctx_with(U_IMG, f"<user-request>\n{U_MD}\n</user-request>")
+    (turn,) = _turns(await route(ev, ctx))
+    assert turn.thread_id == M_SID  # a mention session, not a join
+    assert turn.uploads == (UP_MD,)
+
+
+async def test_prompted_scans_body(ctx):
+    await route(copy.deepcopy(MENTION), ctx)
+    ev = copy.deepcopy(PROMPTED)
+    ev["agentActivity"]["content"]["body"] = f"two files: {U_MD} and {U_IMG}"
+    (turn,) = _turns(await route(ev, ctx))
+    assert turn.uploads == (UP_MD, UP_IMG)
+
+
+async def test_mention_join_scans_thread_portion(ctx, store):
+    store.set_mode(M_ISSUE, "delegated", 2)
+    ev = copy.deepcopy(MENTION)
+    ev["promptContext"] = _ctx_with(
+        U_IMG, f'<primary-directive-thread comment-id="c"><comment>{U_MD}</comment>'
+               "</primary-directive-thread>")
+    (turn,) = _turns(await route(ev, ctx))
+    assert turn.chat_id == f"{M_ISSUE}:2"
+    assert turn.uploads == (UP_MD,)
+
+
+async def test_chat_created_scans_body(ctx):
+    ev = _chat_created()
+    ev["promptContext"] = f"<guidance>{U_MD}</guidance>\nlook at {U_EMBED}"
+    (turn,) = await route(ev, ctx)
+    assert turn.uploads == (UP_EMBED,)
+
+
+async def test_chat_prompted_scans_body(ctx):
+    await route(_chat_created(), ctx)
+    (turn,) = await route(_chat_prompted(f"and {U_IMG}"), ctx)
+    assert turn.uploads == (UP_IMG,)
+
+
+async def test_control_answer_has_no_uploads(ctx, store):
+    await route(copy.deepcopy(MENTION), ctx)
+    store.put_control("req-1", "clarify", M_SID, 1, ["a", "b"])
+    ev = copy.deepcopy(PROMPTED)
+    ev["agentActivity"]["content"]["body"] = f"a {U_MD}"
+    out = await route(ev, ctx)
+    assert [type(d) for d in out] == [ResolveControl]
+    assert out[0].answer == f"a {U_MD}"
+
+
+async def test_activity_metadata_logged(ctx, caplog):
+    await route(copy.deepcopy(MENTION), ctx)
+    ev = copy.deepcopy(PROMPTED)
+    ev["agentActivity"]["sourceMetadata"] = {"type": "comment", "commentId": "c-77"}
+    with caplog.at_level(logging.INFO, logger="hermes_linear.router"):
+        await route(ev, ctx)
+    recs = [r for r in caplog.records if "activity metadata" in r.getMessage()]
+    assert len(recs) == 1 and recs[0].levelno == logging.INFO
+    msg = recs[0].getMessage()
+    assert f"session {M_SID} prompted" in msg
+    assert 'sourceMetadata={"type": "comment", "commentId": "c-77"}' in msg
+    assert "contextualMetadata=null" in msg
+
+    caplog.clear()
+    ev = copy.deepcopy(PROMPTED)  # sourceMetadata null, contextualMetadata absent
+    ev["agentActivity"].pop("contextualMetadata", None)
+    with caplog.at_level(logging.INFO, logger="hermes_linear.router"):
+        await route(ev, ctx)
+    assert not [r for r in caplog.records if "activity metadata" in r.getMessage()]
+
+
+async def test_activity_metadata_log_is_capped(ctx, caplog):
+    ev = _chat_created()
+    ev["agentActivity"]["contextualMetadata"] = {"blob": "x" * (PAYLOAD_LOG_CAP * 2)}
+    with caplog.at_level(logging.INFO, logger="hermes_linear.router"):
+        await route(ev, ctx)
+    (rec,) = [r for r in caplog.records if "activity metadata" in r.getMessage()]
+    assert "contextualMetadata=" in rec.getMessage()
+    assert len(rec.getMessage()) < PAYLOAD_LOG_CAP + 200
