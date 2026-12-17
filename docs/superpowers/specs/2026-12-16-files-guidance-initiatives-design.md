@@ -180,12 +180,14 @@ it (delegation, mention, chat), so the hook's block is the only copy.
 
 ### 3.3 `pre_llm_call` hook (`hooks.on_pre_llm_call`)
 
-Registered with `ctx.register_hook("pre_llm_call", …)`. Reads `HERMES_SESSION_KEY` (as the tool
-hooks do); finds the adapter whose engine has an in-flight turn for that key
-(`TurnEngine.turn_for_session_key`); takes that turn's `agent_session_id`; reads
-`Store.guidance(sid)`; returns `{"context": block}` or `None`. Store reads only (thread-safe), no
-network, no loop hop. Any exception: `None` and a DEBUG log. No key bound or no turn found
-(Slack, CLI, cron, a non-Linear session): `None`.
+Registered with `ctx.register_hook("pre_llm_call", …)`. Uses the tool hooks' `_session(kw)`
+(bound `HERMES_SESSION_PLATFORM` is Linear, else `None`); for each live adapter's store, the
+turn row `store.turn(HERMES_SESSION_MESSAGE_ID)`, else
+`store.latest_turn_for_chat(HERMES_SESSION_CHAT_ID, HERMES_SESSION_THREAD_ID)`, gives the
+`agent_session_id`; reads `Store.guidance(sid)`; returns `{"context": block}` or `None`. Store
+reads only (thread-safe; the hook runs on the agent's thread, so it never reads the engine's
+in-flight dict), no network, no loop hop. Any exception: `None` and a DEBUG log. Not a Linear
+session, or no turn row (Slack, CLI, cron): `None`.
 
 Block:
 
@@ -206,10 +208,10 @@ team's `team_id` comes before that parent; otherwise Linear's order), then works
 Capped at `GUIDANCE_MAX = 8_000` chars (the cut keeps whole rules from the top and ends with
 `[guidance truncated]`).
 
-Verify in T-guidance (first step, a unit test against the real hook dispatch): `pre_llm_call`
-fires on the agent's thread with the gateway session ContextVars bound. If not, fall back to the
-hook's `session_id`/`platform` kwargs: `platform == "linear"` plus a lookup of the in-flight turn
-by Hermes session id recorded at admission.
+Verify in T-guidance (first step, reading core's dispatch path): `pre_llm_call` fires on the
+agent's thread with the gateway session ContextVars bound, as the tool hooks do. If not, fall
+back to the hook's own `platform` kwarg (`"linear"`) plus a store lookup by the hook's
+`session_id`, recorded per turn at admission.
 
 ## 4. Initiatives
 
