@@ -6,7 +6,7 @@
 
 [project]
 name = "hermes-linear"
-version = "0.2.2"
+version = "0.2.3"
 description = "Linear channel (platform) plugin for Hermes Agent"
 readme = "README.md"
 license = {text = "MIT"}
